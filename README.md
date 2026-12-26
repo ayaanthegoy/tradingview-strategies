@@ -1,7 +1,8 @@
 # TradingView strategies (Pine Script)
 
-Pine Script strategies and indicators for futures, mostly Nasdaq (NQ / MNQ) and S&P 500 (ES / MES). Each `.txt` file
-is the same script as the matching `.pine` file, ready to paste into TradingView's Pine editor.
+Pine Script strategies and indicators for futures, mostly Nasdaq (NQ / MNQ) and S&P 500 (ES / MES). The `.txt` files are
+plain Pine Script too, ready to paste into TradingView's Pine editor (12 scripts are kept in both forms; the two copies are
+identical).
 
 | Family | Files |
 |---|---|
