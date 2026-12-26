@@ -1,0 +1,179 @@
+// © ayaanthegoy
+//@version=5
+indicator("SuperTrend ATR Ribbon Cloud [XR Ultimate Pro V3.3]", shorttitle="ST Ribbon XR", overlay=true, max_lines_count=500, max_labels_count=500)
+
+// --- INPUTS ---
+atrLen    = input.int(10, "ATR Lookback Period", minval=1)
+atrMult   = input.float(3.0, "ATR Volatility Multiplier", minval=0.1, step=0.1)
+src       = input.source(hl2, "Source Data Field")
+useWilder = input.bool(true, "Wilder ATR (RMA)")
+confirm   = input.bool(true, "Confirm Signals on Bar Close")
+
+showExit  = input.bool(true, "Enable Exhaustion CLOSE")
+rsiLen    = input.int(7, "RSI Speed Length", minval=2)
+rsiOB     = input.float(81.0, "Overbought (Long Peak)", minval=50, maxval=100, step=0.5)
+rsiOS     = input.float(19.0, "Oversold (Short Bottom)", minval=0, maxval=50, step=0.5)
+
+showReEnt = input.bool(true, "Enable RE-BUY / RE-SELL")
+
+showTgt   = input.bool(true, "Show Targets")
+tp1Mult   = input.float(1.5, "Target 1 (x ATR)", minval=0.1, step=0.1)
+tp2Mult   = input.float(3.0, "Target 2 (x ATR)", minval=0.1, step=0.1)
+tp3Mult   = input.float(4.5, "Target 3 (x ATR)", minval=0.1, step=0.1)
+keepHist  = input.bool(true, "Keep Historical Targets")
+extBars   = input.int(15, "Extension Width (bars)", minval=1)
+
+bullCol   = input.color(#00C853, "Bullish Theme")
+bearCol   = input.color(#D50000, "Bearish Theme")
+exitCol   = input.color(#FFEB3B, "Close Theme")
+reCol     = input.color(#00E5FF, "Re-Entry Theme")
+cloudTr   = input.int(85, "Cloud Transparency", minval=0, maxval=100)
+showSig   = input.bool(true, "Show BUY / SELL Tags")
+colorBars = input.bool(false, "Color Bars by Trend")
+
+// --- ENGINE MATH ---
+superTrend(float s, int len, float mult, bool wilder) =>
+    float atrW = ta.atr(len)
+    float atrS = ta.sma(ta.tr(true), len)
+    float atr  = wilder ? atrW : atrS
+    float up   = s - mult * atr
+    float dn   = s + mult * atr
+    var float upT = na
+    var float dnT = na
+    var int   dir = 1
+    float upPrev = nz(upT, up)
+    float dnPrev = nz(dnT, dn)
+    upT := close > upPrev ? math.max(up, upPrev) : up
+    dnT := close < dnPrev ? math.min(dn, dnPrev) : dn
+    dir := dir == -1 and close > dnPrev ? 1 : dir == 1 and close < upPrev ? -1 : dir
+    [upT, dnT, dir, atr]
+
+[stUp, stDn, dir, atrVal] = superTrend(src, atrLen, atrMult, useWilder)
+
+isBull  = dir == 1
+barOk   = confirm ? barstate.isconfirmed : true
+buySig  = dir == 1  and dir[1] == -1 and barOk
+sellSig = dir == -1 and dir[1] == 1  and barOk
+
+rsiVal    = ta.rsi(close, rsiLen)
+rsiPeak   = ta.highest(rsiVal, 1)
+rsiTrough = ta.lowest(rsiVal, 1)
+
+peakExhausted   = showExit and rsiPeak >= rsiOB and close < high
+bottomExhausted = showExit and rsiTrough <= rsiOS and close > low
+
+// --- STATE MACHINE DETECTION SYSTEM ---
+var int internalPos = 0
+var float peakHigh = na
+var float troughLow = na
+var int barsSinceClose = 0
+
+bool longClose = false
+bool shortClose = false
+bool reBuy = false
+bool reSell = false
+
+if barOk
+    if internalPos == 2 or internalPos == -2
+        barsSinceClose := barsSinceClose + 1
+
+    if buySig
+        internalPos := 1
+        barsSinceClose := 0
+        peakHigh := na
+    else if sellSig
+        internalPos := -1
+        barsSinceClose := 0
+        troughLow := na
+    else if internalPos == 1 and peakExhausted
+        longClose := true
+        internalPos := 2
+        barsSinceClose := 0
+        peakHigh := high
+    else if internalPos == -1 and bottomExhausted
+        shortClose := true
+        internalPos := -2
+        barsSinceClose := 0
+        troughLow := low
+    else if showReEnt and internalPos == 2 and isBull and close > peakHigh and barsSinceClose > 1
+        reBuy := true
+        internalPos := 1
+        barsSinceClose := 0
+    else if showReEnt and internalPos == -2 and not isBull and close < troughLow and barsSinceClose > 1
+        reSell := true
+        internalPos := -1
+        barsSinceClose := 0
+
+// --- VISUAL RENDER MODULES ---
+srcPlot = plot(src, "Source", color=na, display=display.none)
+upPlot  = plot(isBull ? stUp : na, "Bull Trail", bullCol, 2, plot.style_linebr)
+dnPlot  = plot(isBull ? na : stDn, "Bear Trail", bearCol, 2, plot.style_linebr)
+
+fill(srcPlot, upPlot, color.new(bullCol, cloudTr), "Bull Cloud")
+fill(srcPlot, dnPlot, color.new(bearCol, cloudTr), "Bear Cloud")
+barcolor(colorBars ? (isBull ? bullCol : bearCol) : na)
+
+plotshape(showSig and buySig, "BUY", shape.labelup, location.belowbar, bullCol, text="BUY", textcolor=color.white, size=size.normal)
+plotshape(showSig and sellSig, "SELL", shape.labeldown, location.abovebar, bearCol, text="SELL", textcolor=color.white, size=size.normal)
+plotshape(longClose, "CLOSE Long", shape.labeldown, location.abovebar, exitCol, text="CLOSE", textcolor=color.black, size=size.small)
+plotshape(shortClose, "CLOSE Short", shape.labelup, location.belowbar, exitCol, text="CLOSE", textcolor=color.black, size=size.small)
+plotshape(reBuy, "RE-BUY", shape.labelup, location.belowbar, reCol, text="RE-BUY", textcolor=color.black, size=size.small)
+plotshape(reSell, "RE-SELL", shape.labeldown, location.abovebar, reCol, text="RE-SELL", textcolor=color.black, size=size.small)
+
+// --- QUANT TARGETS ENGINE ---
+var array<line> tgtLines = array.new<line>()
+var array<label> tgtLabels = array.new<label>()
+var bool tgtLive = false
+
+retireTargets(array<line> ls, array<label> lbs, bool keep, bool live) =>
+    for l in ls
+        if not keep
+            line.delete(l)
+        else if live
+            line.set_x2(l, bar_index)
+    if not keep or live
+        for lb in lbs
+            label.delete(lb)
+    array.clear(ls)
+    array.clear(lbs)
+
+freezeTargets(array<line> ls, array<label> lbs) =>
+    for l in ls
+        line.set_x2(l, bar_index)
+    for lb in lbs
+        label.set_x(lb, bar_index)
+
+drawLevel(array<line> ls, array<label> lbs, float price, color col, string styleStr, string textStr, int ext) =>
+    string formattedString = textStr + "  " + str.tostring(price, format.mintick)
+    lStyle = styleStr == "solid" ? line.style_solid : styleStr == "dotted" ? line.style_dotted : line.style_dashed
+    array.push(ls, line.new(bar_index, price, bar_index + ext, price, color=col, style=lStyle, width=1))
+    array.push(lbs, label.new(bar_index + ext, price, formattedString, color=color(na), textcolor=col, style=label.style_label_left, size=size.small))
+
+activeTrigger = buySig or sellSig or reBuy or reSell
+
+if showTgt
+    if activeTrigger
+        retireTargets(tgtLines, tgtLabels, keepHist, tgtLive)
+        float dMultiplier = (buySig or reBuy) ? 1.0 : -1.0
+        float structuralEntry = close
+        color coreThemeColor = (buySig or reBuy) ? bullCol : bearCol
+        
+        drawLevel(tgtLines, tgtLabels, structuralEntry, color.gray, "solid", "ENTRY", extBars)
+        drawLevel(tgtLines, tgtLabels, structuralEntry + dMultiplier * tp1Mult * atrVal, coreThemeColor, "dashed", "TP1", extBars)
+        drawLevel(tgtLines, tgtLabels, structuralEntry + dMultiplier * tp2Mult * atrVal, coreThemeColor, "dashed", "TP2", extBars)
+        drawLevel(tgtLines, tgtLabels, structuralEntry + dMultiplier * tp3Mult * atrVal, coreThemeColor, "dotted", "TP3", extBars)
+        tgtLive = true
+    else if (longClose or shortClose) and tgtLive
+        freezeTargets(tgtLines, tgtLabels)
+        tgtLive := false
+
+if barstate.islast and tgtLive
+    for l in tgtLines
+        line.set_x2(l, bar_index + extBars)
+    for lb in tgtLabels
+        label.set_x(lb, bar_index + extBars)
+
+// --- ALERTS ---
+alertcondition(buySig or reBuy, "BUY / RE-BUY Trigger", "Trend Entry Active on {{ticker}} @ {{close}}")
+alertcondition(sellSig or reSell, "SELL / RE-SELL Trigger", "Trend Entry Active on {{ticker}} @ {{close}}")
+alertcondition(longClose or shortClose, "Exhaustion Peak CLOSE", "Peak Exhaustion Hit! Exit positions on {{ticker}} @ {{close}}")

@@ -1,0 +1,678 @@
+//@version=6
+// =============================================================================
+// swing_retrace.pine : tests a GUESSED entry rule for a futures bot (Quantis)
+// -----------------------------------------------------------------------------
+// The bot's real entry trigger is private. This script tests a guess:
+// "rest a limit order against the short-term move, at an earlier swing level".
+// Every rule below is tagged:
+//   KNOWN = seen in the bot's posts
+//   GUESS = inferred from a few chart screenshots, or a choice made for this test
+//
+// Chart: MNQ1! or MGC1! on 1 minute. Orders are calculated on bar close, so
+// they can only fill from the next bar (no look-ahead, no repainting).
+//
+// Bar Magnifier: if your plan has it (Premium or higher), turn it on under
+// Properties > Fill orders > "Using bar magnifier", or add
+// use_bar_magnifier = true below. It uses lower-timeframe data to decide what
+// happened first inside a bar. Without it, TradingView assumes the bar went
+// open > high > low > close when the open is nearer the high, and
+// open > low > high > close otherwise. That guess matters when an entry and its
+// stop or target both fall inside one candle (see the Dec 17 15:59 reference).
+//
+// Alerts: alert() calls only (alertcondition() does not create alerts in a
+// strategy). There are no webhooks, broker links or live orders. To use them,
+// make an alert on this strategy and choose "alert() function calls only".
+// =============================================================================
+// Margin: Pine v6 defaults margin to 100% (no leverage). At that setting one MNQ
+// contract (~$54k notional) needs more than the $50k account, so the tester would
+// refuse or cut orders. 5% is a rough stand-in for futures margin; set your broker's.
+strategy("Swing Retrace (guess test)", shorttitle = "SwingRetrace", overlay = true,
+     initial_capital = 50000, currency = currency.USD, pyramiding = 0,
+     default_qty_type = strategy.fixed, default_qty_value = 1,
+     calc_on_every_tick = false, process_orders_on_close = false,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.75,
+     slippage = 1, backtest_fill_limits_assumption = 1,
+     margin_long = 5, margin_short = 5,
+     max_labels_count = 500, max_lines_count = 500, max_boxes_count = 500)
+
+const string NY = "America/New_York"   // all time logic uses New York time
+
+// =============================================================================
+// Inputs
+// =============================================================================
+const string G_SETUP = "Setup"
+const string G_EXIT  = "Exit"
+const string G_RISK  = "Risk"
+const string G_FILT  = "Filters (all off by default)"
+const string G_TEST  = "Testing"
+const string G_DISP  = "Display"
+
+int    leftBars         = input.int(10, "Pivot left bars", minval = 1, group = G_SETUP)
+int    rightBars        = input.int(3, "Pivot right bars (confirmation delay)", minval = 1, group = G_SETUP)
+float  impulseAtr       = input.float(3.0, "Min impulse (x ATR14)", minval = 0, step = 0.25, group = G_SETUP)
+string entryMode        = input.string("Level", "Entry mode", options = ["Level", "Retrace", "Gap"], group = G_SETUP)
+int    levelLookback    = input.int(180, "Level: lookback (bars)", minval = 5, group = G_SETUP)
+int    levelOffsetTicks = input.int(0, "Level: offset (ticks, + = toward price)", minval = -200, maxval = 200, group = G_SETUP)
+float  retracePct       = input.float(0.4, "Retrace: fraction of impulse", minval = 0.0, maxval = 1.0, step = 0.05, group = G_SETUP)
+float  gapDepth         = input.float(0.3, "Gap: depth into gap", minval = 0.0, maxval = 1.0, step = 0.05, group = G_SETUP)
+string stopMode         = input.string("ATR", "Stop mode", options = ["ATR", "Swing"], group = G_SETUP)
+float  stopAtr          = input.float(3.0, "ATR stop (x ATR14)", minval = 0.1, step = 0.25, group = G_SETUP)
+int    stopBufferTicks  = input.int(4, "Swing stop buffer (ticks)", minval = 0, group = G_SETUP)
+int    expiryBars       = input.int(60, "Order expiry (bars after setup valid)", minval = 1, group = G_SETUP)
+
+float  rr               = input.float(1.0, "Target (R multiple)", minval = 0.1, step = 0.25, group = G_EXIT)
+bool   useMaxHold       = input.bool(false, "Max holding time", inline = "mh", group = G_EXIT)
+int    maxHoldBars      = input.int(90, "bars", minval = 1, inline = "mh", group = G_EXIT)
+bool   useForceClose    = input.bool(false, "Forced close (NY)", inline = "fc", group = G_EXIT)
+int    fcHour           = input.int(15, "", minval = 0, maxval = 17, inline = "fc", group = G_EXIT)
+int    fcMinute         = input.int(55, ":", minval = 0, maxval = 59, inline = "fc", group = G_EXIT,
+     tooltip = "Closes any open trade at this New York time, cancels resting orders and blocks new ones until the 18:00 day reset. Must be before 18:00.")
+
+float  riskUsd          = input.float(300, "Risk per trade ($)", minval = 1, group = G_RISK)
+int    maxContracts     = input.int(10, "Max contracts", minval = 1, group = G_RISK)
+float  dailyLossUsd     = input.float(1100, "Daily loss limit ($, realised)", minval = 1, group = G_RISK)
+
+bool   useEma           = input.bool(false, "EMA trend filter", inline = "ema", group = G_FILT)
+int    emaLen           = input.int(200, "length", minval = 1, inline = "ema", group = G_FILT)
+bool   useSession       = input.bool(false, "Session window (NY)", inline = "ses", group = G_FILT)
+string sessWin          = input.session("0930-1600", "", inline = "ses", group = G_FILT)
+bool   useVol           = input.bool(false, "Volume above average", inline = "vol", group = G_FILT)
+int    volLen           = input.int(20, "length", minval = 1, inline = "vol", group = G_FILT)
+bool   useBreak         = input.bool(false, "Require close beyond previous opposite swing", group = G_FILT)
+
+bool   allowLong        = input.bool(true, "Allow long setups", group = G_TEST)
+bool   allowShort       = input.bool(true, "Allow short setups", group = G_TEST)
+int    startDate        = input.time(timestamp("01 Jan 2020 00:00 -0500"), "Start date", group = G_TEST)
+int    endDate          = input.time(timestamp("31 Dec 2030 23:59 -0500"), "End date", group = G_TEST)
+bool   reverseDir       = input.bool(false, "Reverse direction (control test)", group = G_TEST,
+     tooltip = "Trades the opposite side at the same entry price with stop and target swapped. A stop order is used where a limit would fill at once. Long/short toggles above refer to the setup side, so Reverse runs exactly the same setups.")
+
+bool   showRefs         = input.bool(true, "Show reference signals", group = G_DISP,
+     tooltip = "Draws the signals read off the bot's videos on MNQ/NQ or MGC/GC. Display only: never used by the trading logic.")
+float  refOffNQ         = input.float(0.0, "Reference price offset NQ (roll)", step = 0.25, group = G_DISP)
+float  refOffGC         = input.float(0.0, "Reference price offset GC (roll)", step = 0.1, group = G_DISP)
+bool   showTable        = input.bool(true, "Show stats table", group = G_DISP)
+
+// =============================================================================
+// Types and state
+// =============================================================================
+// One side's setup state. dir = 1 tracks swing lows (long setups),
+// dir = -1 tracks swing highs (short setups, the exact mirror).
+type Side
+    int   dir
+    float swingPrice
+    int   swingBar
+    float extreme              // highest high since the swing low (long) / lowest low since the swing high (short)
+    bool  broken     = false   // a bar closed beyond the swing
+    bool  done       = false   // swing already traded, expired, cancelled or replaced
+    int   validSince           // bar the setup first became valid (for expiry)
+    float gapEdge              // newest 3-candle gap: edge nearer the impulse extreme
+    float gapFar               // the other edge
+    float oppLevel             // previous opposite swing (filter)
+    bool  brokeOpp   = false
+    bool  marked     = false   // swing marker drawn
+
+// The one resting order (actual traded direction after Reverse).
+type Order
+    int    dir        = 0      // 0 = none, 1 = buy, -1 = sell
+    int    setupDir   = 0
+    string id         = ""
+    float  entry
+    float  stop
+    float  target
+    int    qty        = 0
+    int    swingBar
+    float  swingPrice
+    int    validSince
+    bool   isStop     = false
+    line   ln
+
+var Side  sideL = Side.new(dir = 1)
+var Side  sideS = Side.new(dir = -1)
+var Order P     = Order.new()
+
+var array<float> swHiP = array.new<float>()
+var array<int>   swHiB = array.new<int>()
+var array<float> swLoP = array.new<float>()
+var array<int>   swLoB = array.new<int>()
+
+// =============================================================================
+// Reference signals (display and match counting ONLY, never trading logic)
+// Read off the bot's videos, New York time, 2026. market 1 = NQ, 2 = GC.
+// refR = 1R in points (entry to stop). Where the stop is missing it is assumed:
+// Dec 17 ~15:04 uses the shown exit (assumes -1R), Dec 18 uses the target (assumes +1R).
+// =============================================================================
+const int REF_N = 15
+var array<int> refT = array.from(
+     timestamp(NY, 2026, 11, 19,  1, 50), timestamp(NY, 2026, 11, 20,  3, 28), timestamp(NY, 2026, 12,  8, 10,  6),
+     timestamp(NY, 2026, 12,  9, 20, 35), timestamp(NY, 2026, 12, 10,  1, 19), timestamp(NY, 2026, 12, 10,  2, 51),
+     timestamp(NY, 2026, 12, 10,  8, 37), timestamp(NY, 2026, 12, 10,  9, 34), timestamp(NY, 2026, 12, 10, 12, 15),
+     timestamp(NY, 2026, 12, 10, 13, 39), timestamp(NY, 2026, 12, 17, 11, 18), timestamp(NY, 2026, 12, 17, 15,  4),
+     timestamp(NY, 2026, 12, 17, 15, 59), timestamp(NY, 2026, 12, 18, 13,  0), timestamp(NY, 2026, 12, 21, 11, 21))
+var array<int>   refMk   = array.from(1, 2, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 1, 2, 1)
+var array<int>   refSide = array.from(1, -1, -1, -1, -1, -1, -1, 1, -1, -1, 1, 1, 1, -1, 1)
+var array<float> refE    = array.from(27614.50, 3587.0, 26639.75, 26597.75, 3796.9, 3795.8, 26641.00, 26766.00,
+     3750.6, 3741.5, 27424.50, 27639.00, 27642.75, 3675.1, 28027.50)
+var array<float> refS    = array.from(27559.75, 3602.0, 26712.50, 26677.75, 3805.1, 3802.7, 26711.25, 26582.25,
+     3761.7, 3750.7, 27345.75, float(na), 27598.75, float(na), 27971.50)
+var array<float> refTp   = array.from(27669.25, 3572.0, 26567.00, 26517.75, 3788.7, 3788.9, 26570.75, 26858.0,
+     3739.5, 3732.3, 27503.25, float(na), 27686.75, 3668.0, 28083.50)
+var array<float> refR    = array.from(54.75, 15.0, 72.75, 80.0, 8.2, 6.9, 70.25, 183.75,
+     11.1, 9.2, 78.75, 50.25, 44.0, 7.1, 56.0)
+var array<string> refNote = array.from(
+     "Nov 19 01:50, shown +1R", "Nov 20 03:28, shown +1R", "Dec 8 10:06, shown +1R", "Dec 9 20:35, shown +1R",
+     "Dec 10 01:19, shown -1R (stop/target approx)", "Dec 10 02:51, shown +1R", "Dec 10 08:37, shown +1R",
+     "Dec 10 09:34, shown +0.5R (target approx)", "Dec 10 12:15, shown +1R", "Dec 10 13:39, shown +1R",
+     "Dec 17 11:18, result not shown", "Dec 17 ~15:04, loss, exit 27588.75 (stop not shown)",
+     "Dec 17 15:59, +1R, fill and target in one candle", "Dec 18 ~13:00, shown +1R (stop not shown)",
+     "Dec 21 11:21, shown +1R")
+var array<bool> refDrawn   = array.new<bool>(REF_N, false)
+var array<bool> refMatched = array.new<bool>(REF_N, false)
+
+int refMkt = syminfo.root == "MNQ" or syminfo.root == "NQ" ? 1 : syminfo.root == "MGC" or syminfo.root == "GC" ? 2 : 0
+float refOff = refMkt == 1 ? refOffNQ : refOffGC
+
+// =============================================================================
+// Series calculated on every bar (global scope, so ta.* history is consistent)
+// =============================================================================
+float atr     = ta.atr(14)
+float emaV    = ta.ema(close, emaLen)
+float volAvg  = ta.sma(volume, volLen)
+float pl      = ta.pivotlow(low, leftBars, rightBars)    // non-na only once `rightBars` bars have passed
+float ph      = ta.pivothigh(high, leftBars, rightBars)
+float hhR     = ta.highest(high, rightBars + 1)          // swing bar .. now
+float llR     = ta.lowest(low, rightBars + 1)
+float hcR     = ta.highest(close, rightBars + 1)
+float lcR     = ta.lowest(close, rightBars + 1)
+bool  bullGap = bar_index >= 2 and low > high[2]         // candle 3 low above candle 1 high; candle 3 = this closed bar
+bool  bearGap = bar_index >= 2 and high < low[2]
+
+plot(useEma ? emaV : na, "EMA filter", color = color.new(color.gray, 30))
+
+// Newest gaps seen so far (adopted by a swing confirmed after them).
+var float lgBullEdge = na
+var float lgBullFar  = na
+var int   lgBullBar  = na
+var float lgBearEdge = na
+var float lgBearFar  = na
+var int   lgBearBar  = na
+if bullGap
+    lgBullEdge := low
+    lgBullFar  := high[2]
+    lgBullBar  := bar_index - 2
+if bearGap
+    lgBearEdge := high
+    lgBearFar  := low[2]
+    lgBearBar  := bar_index - 2
+
+// =============================================================================
+// Helpers
+// =============================================================================
+// Trading day key: the day resets at 18:00 New York (18:00 + 6h = next midnight).
+tradingDayKey(int t) =>
+    int t2 = t + 6 * 3600000
+    year(t2, NY) * 10000 + month(t2, NY) * 100 + dayofmonth(t2, NY)
+
+// Most recent confirmed swing in (ps, bs) whose bar is before `beforeBar`.
+lastSwingBefore(array<float> ps, array<int> bs, int beforeBar) =>
+    float res = na
+    int n = array.size(ps)
+    if n > 0
+        for i = n - 1 to 0
+            if array.get(bs, i) < beforeBar
+                res := array.get(ps, i)
+                break
+    res
+
+// Nearest confirmed swing high or low (bar >= cutoff) below `ref` (dir 1) or above it (dir -1).
+nearestLevel(int dir, float ref, int cutoff) =>
+    float best    = na
+    int   bestBar = na
+    for k = 0 to 1
+        array<float> ps = k == 0 ? swHiP : swLoP
+        array<int>   bs = k == 0 ? swHiB : swLoB
+        int n = array.size(ps)
+        if n > 0
+            for i = n - 1 to 0
+                int b = array.get(bs, i)
+                if b < cutoff
+                    break
+                float p = array.get(ps, i)
+                bool better = dir == 1 ? (p < ref and (na(best) or p > best)) : (p > ref and (na(best) or p < best))
+                if better
+                    best    := p
+                    bestBar := b
+    [best, bestBar]
+
+// Start tracking a newly confirmed swing.
+newSwing(Side s, float price, int sb, float ext, float opp, bool brokeOppNow, float gEdge, float gFar, int gBar) =>
+    s.swingPrice := price
+    s.swingBar   := sb
+    s.extreme    := ext
+    s.broken     := false
+    s.done       := false
+    s.validSince := na
+    s.marked     := false
+    s.oppLevel   := opp
+    s.brokeOpp   := brokeOppNow
+    bool gapOk = not na(gBar) and gBar >= sb               // gap must sit inside the impulse
+    s.gapEdge    := gapOk ? gEdge : na
+    s.gapFar     := gapOk ? gFar : na
+    true
+
+// Per-bar update of a side after confirmation.
+updateSide(Side s, bool newGap, float gEdge, float gFar, int gBar) =>
+    if not na(s.swingPrice)
+        s.extreme := s.dir == 1 ? math.max(s.extreme, high) : math.min(s.extreme, low)
+        if (close - s.swingPrice) * s.dir < 0
+            s.broken := true
+        if not na(s.oppLevel) and (close - s.oppLevel) * s.dir > 0
+            s.brokeOpp := true
+        if newGap and gBar >= s.swingBar
+            s.gapEdge := gEdge
+            s.gapFar  := gFar
+        if not na(s.gapFar) and (close - s.gapFar) * s.dir < 0   // a close through the gap drops it
+            s.gapEdge := na
+            s.gapFar  := na
+    true
+
+// Setup check for one side. Returns [valid, entry, stop, target, qty, levelBar] in SETUP terms.
+candidate(Side s) =>
+    bool  ok     = not na(s.swingPrice) and not s.broken and not s.done and not na(atr)
+    float entry  = na
+    float stop   = na
+    float target = na
+    int   qty    = 0
+    int   lvlBar = na
+    if ok
+        // GUESS: the impulse away from the swing must be at least impulseAtr x ATR(14).
+        float imp = (s.extreme - s.swingPrice) * s.dir
+        ok := imp >= impulseAtr * atr
+        if ok
+            if entryMode == "Level"
+                // GUESS (leading idea): limit at the nearest earlier swing level between price and
+                // the impulse start. The impulse only has to lie within the lookback.
+                ok := bar_index - s.swingBar <= levelLookback
+                if ok
+                    [lp, lb] = nearestLevel(s.dir, close, bar_index - levelLookback)
+                    if na(lp)
+                        ok := false
+                    else
+                        entry  := lp + s.dir * levelOffsetTicks * syminfo.mintick
+                        lvlBar := lb
+            else if entryMode == "Retrace"
+                // GUESS: fixed fraction of the impulse (one chart shows 42% and 14%, so a single % is doubtful).
+                entry := s.extreme - s.dir * retracePct * imp
+            else
+                // GUESS / comparison only: the team says it does not use fair value gaps.
+                if na(s.gapEdge)
+                    ok := false
+                else
+                    entry := s.gapEdge - s.dir * gapDepth * math.abs(s.gapEdge - s.gapFar)
+    if ok
+        entry := math.round_to_mintick(entry)
+        // KNOWN: resting limit order. GUESS: placed against the move, so it must be on the far side of price.
+        ok := (close - entry) * s.dir > 0
+    if ok
+        // GUESS: stop rule unknown; ATR vs swing is one of the things under test.
+        stop := stopMode == "ATR" ? entry - s.dir * stopAtr * atr : s.swingPrice - s.dir * stopBufferTicks * syminfo.mintick
+        stop := math.round_to_mintick(stop)
+        ok := (entry - stop) * s.dir > 0
+    if ok
+        // KNOWN: fixed stop and target, target normally 1R.
+        target := math.round_to_mintick(entry + rr * (entry - stop))
+        // KNOWN: risk up to $300. Size on the stop actually traded (target side when reversed). Never round up.
+        float riskPts = reverseDir ? math.abs(target - entry) : math.abs(entry - stop)
+        qty := riskPts > 0 ? math.min(maxContracts, math.floor(riskUsd / (riskPts * syminfo.pointvalue))) : 0
+        ok := qty > 0
+    if ok
+        bool sideOk = s.dir == 1 ? allowLong : allowShort
+        bool emaOk  = not useEma or (s.dir == 1 ? close > emaV : close < emaV)
+        bool volOk  = not useVol or volume > volAvg
+        bool brkOk  = not useBreak or s.brokeOpp
+        ok := sideOk and emaOk and volOk and brkOk
+    [ok, entry, stop, target, qty, lvlBar]
+
+f_px(float x) => str.tostring(x, format.mintick)
+
+// Cancel the resting order (entry and its attached exit).
+cancelOrder(Order p, Side ls, Side ss, string reason) =>
+    if p.dir != 0
+        strategy.cancel(p.id)
+        strategy.cancel(p.id + " exit")
+        if not na(p.ln)
+            line.delete(p.ln)
+        Side s = p.setupDir == 1 ? ls : ss
+        if s.swingBar == p.swingBar
+            s.done := true                                // at most one trade per swing point
+        alert(syminfo.ticker + " " + p.id + " order CANCELLED (" + reason + ") @ " + f_px(p.entry), alert.freq_once_per_bar_close)
+        p.dir := 0
+    true
+
+// Place, replace or move the resting order. Stop and target are fixed here and never change after the fill.
+placeOrder(Order p, Side s, float entry, float stop, float target, int qty, int lvlBar, bool isMove) =>
+    int    d    = reverseDir ? -s.dir : s.dir
+    float  st   = reverseDir ? target : stop
+    float  tp   = reverseDir ? stop : target
+    // A buy above price or a sell below price must be a stop order (only happens in Reverse).
+    bool   isSt = d == 1 ? entry >= close : entry <= close
+    string id   = d == 1 ? "Long" : "Short"
+    if p.dir != 0 and (p.id != id or p.isStop != isSt)
+        strategy.cancel(p.id)
+        strategy.cancel(p.id + " exit")
+    if isSt
+        strategy.entry(id, d == 1 ? strategy.long : strategy.short, qty = qty, stop = entry, comment = id)
+    else
+        strategy.entry(id, d == 1 ? strategy.long : strategy.short, qty = qty, limit = entry, comment = id)
+    // Submitted with the entry so the bracket already applies on the fill bar.
+    strategy.exit(id + " exit", from_entry = id, stop = st, limit = tp, comment_profit = "TP", comment_loss = "SL")
+    if not na(p.ln)
+        line.delete(p.ln)
+    color c = d == 1 ? color.teal : color.fuchsia
+    p.ln := line.new(bar_index, entry, bar_index + 1, entry, color = c, style = line.style_dashed, width = 2)
+    if not s.marked
+        label.new(s.swingBar, s.swingPrice, "", style = label.style_circle, color = color.new(c, 20), size = size.tiny,
+             tooltip = "Swing used: " + f_px(s.swingPrice))
+        if not na(lvlBar)
+            float lvl = entry - s.dir * levelOffsetTicks * syminfo.mintick
+            label.new(lvlBar, lvl, "", style = label.style_diamond, color = color.new(color.yellow, 20), size = size.tiny,
+                 tooltip = "Level used: " + f_px(lvl))
+        s.marked := true
+    p.dir        := d
+    p.setupDir   := s.dir
+    p.id         := id
+    p.entry      := entry
+    p.stop       := st
+    p.target     := tp
+    p.qty        := qty
+    p.swingBar   := s.swingBar
+    p.swingPrice := s.swingPrice
+    p.validSince := s.validSince
+    p.isStop     := isSt
+    alert(syminfo.ticker + " " + id + (isSt ? " stop" : " limit") + " order " + (isMove ? "MOVED" : "PLACED") + " @ " + f_px(entry)
+         + " | stop " + f_px(st) + " | target " + f_px(tp) + " | qty " + str.tostring(qty), alert.freq_once_per_bar_close)
+    true
+
+// =============================================================================
+// 1) Trading day and daily loss limit (KNOWN: $1,100 daily loss limit; day resets 18:00 NY)
+// =============================================================================
+var float prevNet     = 0.0
+var int   curDay      = na
+var float dayStartNet = 0.0
+var bool  halted      = false
+int dayKey = tradingDayKey(time)
+if na(curDay) or dayKey != curDay
+    curDay      := dayKey
+    dayStartNet := prevNet
+    halted      := false
+
+// =============================================================================
+// 2) Detect fills and exits (from the Strategy Tester's own trade list)
+// =============================================================================
+var int   seenEntries = 0
+var int   seenExits   = 0
+var float trStop      = na
+var float trTarget    = na
+var int   trEntryBar  = na
+var box   trWinBox    = na
+var box   trLossBox   = na
+var array<float> rList = array.new<float>()
+
+int totalTrades = strategy.closedtrades + strategy.opentrades
+if totalTrades > seenEntries
+    for k = seenEntries to totalTrades - 1
+        float ep = na
+        int   eb = na
+        int   et = na
+        float sz = na
+        if k < strategy.closedtrades
+            ep := strategy.closedtrades.entry_price(k)
+            eb := strategy.closedtrades.entry_bar_index(k)
+            et := strategy.closedtrades.entry_time(k)
+            sz := strategy.closedtrades.size(k)
+        else
+            int j = k - strategy.closedtrades
+            ep := strategy.opentrades.entry_price(j)
+            eb := strategy.opentrades.entry_bar_index(j)
+            et := strategy.opentrades.entry_time(j)
+            sz := strategy.opentrades.size(j)
+        int d = sz > 0 ? 1 : -1
+        int q = int(math.abs(sz))
+        trStop     := P.dir != 0 ? P.stop : na
+        trTarget   := P.dir != 0 ? P.target : na
+        trEntryBar := eb
+        color c = d == 1 ? color.teal : color.fuchsia
+        label.new(eb, ep, (d == 1 ? "LONG " : "SHORT ") + f_px(ep) + " x" + str.tostring(q),
+             style = d == 1 ? label.style_triangleup : label.style_triangledown, color = c, textcolor = c, size = size.small,
+             tooltip = "Stop " + f_px(trStop) + " | Target " + f_px(trTarget))
+        if not na(trTarget) and not na(trStop)
+            trWinBox  := box.new(eb, math.max(ep, trTarget), bar_index, math.min(ep, trTarget),
+                 border_color = color.new(color.green, 50), bgcolor = color.new(color.green, 85))
+            trLossBox := box.new(eb, math.max(ep, trStop), bar_index, math.min(ep, trStop),
+                 border_color = color.new(color.red, 50), bgcolor = color.new(color.red, 85))
+        if P.dir != 0
+            Side s = P.setupDir == 1 ? sideL : sideS
+            if s.swingBar == P.swingBar
+                s.done := true                            // one trade per swing point
+            if not na(P.ln)
+                line.set_x2(P.ln, eb)                     // keep the resting-order line up to the fill
+            P.dir := 0
+        alert(syminfo.ticker + (d == 1 ? " LONG" : " SHORT") + " FILLED @ " + f_px(ep) + " x" + str.tostring(q)
+             + " | stop " + f_px(trStop) + " | target " + f_px(trTarget), alert.freq_once_per_bar_close)
+        // Reference match counting (display only).
+        if refMkt != 0
+            for r = 0 to REF_N - 1
+                if array.get(refMk, r) == refMkt and not array.get(refMatched, r) and array.get(refSide, r) == d
+                    bool tOk = math.abs(et - array.get(refT, r)) <= 15 * 60000
+                    bool pOk = math.abs(ep - (array.get(refE, r) + refOff)) <= 0.25 * array.get(refR, r)
+                    if tOk and pOk
+                        array.set(refMatched, r, true)
+    seenEntries := totalTrades
+
+if strategy.closedtrades > seenExits
+    for k = seenExits to strategy.closedtrades - 1
+        float ep = strategy.closedtrades.entry_price(k)
+        float xp = strategy.closedtrades.exit_price(k)
+        int   xb = strategy.closedtrades.exit_bar_index(k)
+        float sz = strategy.closedtrades.size(k)
+        float pf = strategy.closedtrades.profit(k)
+        string xc = strategy.closedtrades.exit_comment(k)
+        int   d  = sz > 0 ? 1 : -1
+        // R from actual fill prices: (exit - entry) / (entry - planned stop).
+        float riskPts = na(trStop) ? na : math.abs(ep - trStop)
+        float r = riskPts > 0 ? (xp - ep) * d / riskPts : na
+        if not na(r)
+            array.push(rList, r)
+        bool  win = pf > 0
+        color c   = win ? color.green : color.red
+        string rTxt = na(r) ? "?R" : (r >= 0 ? "+" : "") + str.tostring(r, "0.00") + "R"
+        label.new(xb, xp, rTxt + " " + xc, style = label.style_label_left, color = c, textcolor = color.white, size = size.small,
+             tooltip = "Exit " + f_px(xp) + " | P&L $" + str.tostring(pf, "0.00"))
+        if not na(trWinBox)
+            box.set_right(trWinBox, xb)
+            box.set_right(trLossBox, xb)
+        trWinBox  := na
+        trLossBox := na
+        string what = xc == "TP" ? "TARGET HIT" : xc == "SL" ? "STOPPED" : "CLOSED (" + xc + ")"
+        alert(syminfo.ticker + (d == 1 ? " LONG " : " SHORT ") + what + " @ " + f_px(xp) + " | " + rTxt
+             + " | $" + str.tostring(pf, "0.00"), alert.freq_once_per_bar_close)
+    seenExits := strategy.closedtrades
+
+// Daily loss check on realised P&L (includes commission).
+float todayPnl = strategy.netprofit - dayStartNet
+if not halted and todayPnl <= -dailyLossUsd
+    halted := true
+    alert(syminfo.ticker + " DAILY LOSS LIMIT reached (" + str.tostring(todayPnl, "0.00") + "). No new trades until 18:00 NY.",
+         alert.freq_once_per_bar_close)
+
+// =============================================================================
+// 3) Swings: confirm pivots (only after `rightBars` bars) and update setups
+// =============================================================================
+if not na(pl)
+    int sb = bar_index - rightBars
+    float opp = lastSwingBefore(swHiP, swHiB, sb)
+    newSwing(sideL, pl, sb, hhR, opp, not na(opp) and hcR > opp, lgBullEdge, lgBullFar, lgBullBar)
+    array.push(swLoP, pl)
+    array.push(swLoB, sb)
+    if array.size(swLoP) > 300
+        array.shift(swLoP)
+        array.shift(swLoB)
+if not na(ph)
+    int sb = bar_index - rightBars
+    float opp = lastSwingBefore(swLoP, swLoB, sb)
+    newSwing(sideS, ph, sb, llR, opp, not na(opp) and lcR < opp, lgBearEdge, lgBearFar, lgBearBar)
+    array.push(swHiP, ph)
+    array.push(swHiB, sb)
+    if array.size(swHiP) > 300
+        array.shift(swHiP)
+        array.shift(swHiB)
+
+updateSide(sideL, bullGap, low, high[2], bar_index - 2)
+updateSide(sideS, bearGap, high, low[2], bar_index - 2)
+
+// =============================================================================
+// 4) Time windows and time-based exits
+// =============================================================================
+bool inDate   = time >= startDate and time <= endDate
+bool inSess   = not useSession or not na(time(timeframe.period, sessWin, NY))
+int  openMin  = hour(time, NY) * 60 + minute(time, NY)
+int  closeMin = hour(time_close, NY) * 60 + minute(time_close, NY)
+int  fcMin    = fcHour * 60 + fcMinute
+// From the forced-close time until the 18:00 reset.
+bool afterFc  = useForceClose and openMin < 18 * 60 and (openMin >= fcMin or closeMin >= fcMin)
+
+// KNOWN: trades are not held long. GUESS: the 90-bar cap. Orders go out at the next bar's open.
+if strategy.position_size != 0
+    if useMaxHold and not na(trEntryBar) and bar_index - trEntryBar + 1 >= maxHoldBars
+        strategy.close_all(comment = "Time")
+    else if afterFc
+        strategy.close_all(comment = "EOD")
+
+// =============================================================================
+// 5) Order management (KNOWN: one position at a time, long and short, day and night)
+// =============================================================================
+bool canTrade = inDate and inSess and not halted and not afterFc
+
+if P.dir != 0 and strategy.position_size == 0
+    if not canTrade
+        cancelOrder(P, sideL, sideS, halted ? "daily loss limit" : afterFc ? "forced close window" : "outside session/date")
+    else if (close - P.swingPrice) * P.setupDir < 0
+        cancelOrder(P, sideL, sideS, "close beyond swing")
+    else if not na(P.validSince) and bar_index - P.validSince >= expiryBars
+        cancelOrder(P, sideL, sideS, "expired")
+
+if canTrade and strategy.position_size == 0
+    [lOk, lE, lS, lT, lQ, lLv] = candidate(sideL)
+    [sOk, sE, sS, sT, sQ, sLv] = candidate(sideS)
+    // Expiry counts from the bar the setup first became valid.
+    if lOk and na(sideL.validSince)
+        sideL.validSince := bar_index
+    if not na(sideL.validSince) and bar_index - sideL.validSince >= expiryBars
+        sideL.done := true
+        lOk := false
+    if sOk and na(sideS.validSince)
+        sideS.validSince := bar_index
+    if not na(sideS.validSince) and bar_index - sideS.validSince >= expiryBars
+        sideS.done := true
+        sOk := false
+    // If both sides are valid, use the more recent swing (tie goes to long).
+    int bestDir = 0
+    if lOk and sOk
+        bestDir := sideL.swingBar >= sideS.swingBar ? 1 : -1
+    else if lOk
+        bestDir := 1
+    else if sOk
+        bestDir := -1
+    if bestDir != 0
+        Side  b   = bestDir == 1 ? sideL : sideS
+        float bE  = bestDir == 1 ? lE : sE
+        float bS  = bestDir == 1 ? lS : sS
+        float bT  = bestDir == 1 ? lT : sT
+        int   bQ  = bestDir == 1 ? lQ : sQ
+        int   bLv = bestDir == 1 ? lLv : sLv
+        if P.dir == 0
+            placeOrder(P, b, bE, bS, bT, bQ, bLv, false)
+        else if b.swingBar > P.swingBar
+            // A newer valid setup replaces the resting order.
+            Side old = P.setupDir == 1 ? sideL : sideS
+            if old.swingBar == P.swingBar
+                old.done := true
+            alert(syminfo.ticker + " " + P.id + " order CANCELLED (replaced by newer setup) @ " + f_px(P.entry), alert.freq_once_per_bar_close)
+            placeOrder(P, b, bE, bS, bT, bQ, bLv, false)
+        else if b.dir == P.setupDir and b.swingBar == P.swingBar and entryMode != "Level" and bE != P.entry
+            // Retrace: follow an extending impulse. Gap: follow the newest gap. Level: frozen.
+            placeOrder(P, b, bE, bS, bT, bQ, bLv, true)
+
+// =============================================================================
+// 6) Drawing upkeep
+// =============================================================================
+if P.dir != 0 and not na(P.ln)
+    line.set_x2(P.ln, bar_index + 1)
+if strategy.position_size != 0 and not na(trWinBox)
+    box.set_right(trWinBox, bar_index)
+    box.set_right(trLossBox, bar_index)
+
+// Reference signals (display only).
+if showRefs and refMkt != 0
+    for r = 0 to REF_N - 1
+        if not array.get(refDrawn, r) and array.get(refMk, r) == refMkt
+            int t = array.get(refT, r)
+            if time <= t and time_close > t
+                int   sd = array.get(refSide, r)
+                float e  = array.get(refE, r) + refOff
+                float st = array.get(refS, r) + refOff
+                float tp = array.get(refTp, r) + refOff
+                label.new(bar_index, e, "REF " + (sd == 1 ? "L " : "S ") + f_px(e),
+                     style = sd == 1 ? label.style_label_up : label.style_label_down,
+                     color = color.new(color.purple, 10), textcolor = color.white, size = size.small,
+                     tooltip = array.get(refNote, r) + "\nEntry " + f_px(e) + " | Stop " + f_px(st) + " | Target " + f_px(tp))
+                if not na(st)
+                    line.new(bar_index, st, bar_index + 15, st, color = color.new(color.purple, 0), style = line.style_dotted, width = 2)
+                if not na(tp)
+                    line.new(bar_index, tp, bar_index + 15, tp, color = color.new(color.purple, 0), style = line.style_dotted, width = 2)
+                array.set(refDrawn, r, true)
+
+// =============================================================================
+// 7) Stats table
+// =============================================================================
+var int   firstTime = time
+var table tbl = table.new(position.top_right, 2, 11, bgcolor = color.new(color.black, 15),
+     frame_color = color.gray, frame_width = 1, border_color = color.new(color.gray, 70), border_width = 1)
+
+setRow(table t, int row, string k, string v, color vc) =>
+    table.cell(t, 0, row, k, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, row, v, text_color = vc, text_size = size.small, text_halign = text.align_right)
+
+f_usd(float x) => (x < 0 ? "-$" : "$") + str.tostring(math.abs(x), "#,##0")
+
+if showTable and barstate.islast
+    int   nT  = strategy.closedtrades
+    float wr  = nT > 0 ? 100.0 * strategy.wintrades / nT : na
+    float pfv = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    float avR = array.size(rList) > 0 ? array.avg(rList) : na
+    int nRef = 0
+    int nHit = 0
+    if refMkt != 0
+        for r = 0 to REF_N - 1
+            int t = array.get(refT, r)
+            if array.get(refMk, r) == refMkt and t >= firstTime and t <= time
+                nRef += 1
+                if array.get(refMatched, r)
+                    nHit += 1
+    string verdict = refMkt == 0 ? "use MNQ1! or MGC1!" : nRef == 0 ? "no ref signals in loaded history"
+         : nHit * 2 < nRef ? "GUESS REJECTED (< half match)" : "at least half match"
+    color vColor = refMkt == 0 or nRef == 0 ? color.silver : nHit * 2 < nRef ? color.red : color.green
+    setRow(tbl, 0, "Mode", entryMode + " / " + stopMode + (reverseDir ? " / REVERSED" : ""), color.white)
+    setRow(tbl, 1, "Trades", str.tostring(nT), color.white)
+    setRow(tbl, 2, "Win rate", na(wr) ? "-" : str.tostring(wr, "0.0") + "%", color.white)
+    setRow(tbl, 3, "Profit factor", na(pfv) ? "-" : str.tostring(pfv, "0.00"), color.white)
+    setRow(tbl, 4, "Average R", na(avR) ? "-" : str.tostring(avR, "0.00"), na(avR) ? color.white : avR >= 0 ? color.green : color.red)
+    setRow(tbl, 5, "Net P&L", f_usd(strategy.netprofit), strategy.netprofit >= 0 ? color.green : color.red)
+    setRow(tbl, 6, "Max drawdown", f_usd(strategy.max_drawdown), color.red)
+    setRow(tbl, 7, "Today P&L (realised)", f_usd(todayPnl) + (strategy.position_size != 0 ? "  open " + f_usd(strategy.openprofit) : ""),
+         todayPnl >= 0 ? color.green : color.red)
+    setRow(tbl, 8, "Day status", halted ? "HALTED (loss limit)" : "trading", halted ? color.red : color.white)
+    setRow(tbl, 9, "Ref matches", str.tostring(nHit) + " / " + str.tostring(nRef), color.white)
+    setRow(tbl, 10, "Verdict", verdict, vColor)
+
+prevNet := strategy.netprofit

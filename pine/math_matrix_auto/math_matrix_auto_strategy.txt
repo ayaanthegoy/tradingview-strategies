@@ -1,0 +1,70 @@
+//@version=5
+strategy("AI Math Matrix - Auto Detect", overlay=true, initial_capital=500000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=2.50, slippage=1)
+
+// === BACKWARD COMPATIBLE FILTER SETTINGS ===
+hmaLength    = input.int(21, title="Hull Trend Length (Shortened for Fast Data)", minval=2)
+cmoLength    = input.int(14, title="Chande Momentum Length", minval=1)
+cmoLevel     = input.int(20, title="Chande Threshold (Widened)", minval=1, maxval=99)
+atrLength    = input.int(14, title="ATR Length", minval=1)
+slMultiplier = input.float(1.5, title="SL Multiplier", minval=0.1)
+tpMultiplier = input.float(3.0, title="TP Multiplier", minval=0.1)
+
+// FIX: the session is now read in an explicit time zone. Without one, TradingView uses the
+// exchange's zone, which is Chicago on CME futures (ES1!, NQ1!) -> "0930-1600" meant 10:30-17:00 New York.
+sessionHours = input.session("0930-1600", title="Trading hours", group="Session")
+sessionTZ    = input.string("America/New_York", title="Time zone", options=["America/New_York", "America/Chicago", "Europe/London", "UTC"], group="Session")
+
+// === NON-LOOK-AHEAD MATHEMATICS ===
+mathHMA(src, len) =>
+    ta.wma(2 * ta.wma(src, int(len / 2)) - ta.wma(src, len), int(math.sqrt(len)))
+
+trendMatrix    = mathHMA(close, hmaLength)
+momentumMatrix = ta.cmo(close, cmoLength)
+atrValue       = ta.atr(atrLength)
+
+plot(trendMatrix, color=close > trendMatrix ? color.green : color.red, linewidth=2, title="Trend Matrix")
+
+// === TIME BOUNDARIES ===
+is_active_session = not na(time(timeframe.period, sessionHours + ":23456", sessionTZ))
+bar_is_confirmed  = barstate.isconfirmed
+
+// FIX: no entries until the ATR exists (otherwise the stop and target are na and the trade is never protected)
+longEntry  = (close > trendMatrix) and ta.crossover(momentumMatrix, -cmoLevel) and is_active_session and bar_is_confirmed and not na(atrValue)
+shortEntry = (close < trendMatrix) and ta.crossunder(momentumMatrix, cmoLevel) and is_active_session and bar_is_confirmed and not na(atrValue)
+
+// === EXECUTION ENGINE ===
+var float mathSL = na
+var float mathTP = na
+bool enteredThisBar = false
+
+// FIX: the stop/target bracket is sent together with the entry, so it is live from the fill bar.
+// Before, strategy.exit was only sent once a position existed -> the entry bar had no stop or target.
+if (longEntry and strategy.position_size == 0)
+    mathSL := close - (atrValue * slMultiplier)
+    mathTP := close + (atrValue * tpMultiplier)
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Close Long", "Long", stop=mathSL, limit=mathTP)
+    enteredThisBar := true
+
+if (shortEntry and strategy.position_size == 0 and not enteredThisBar)
+    mathSL := close + (atrValue * slMultiplier)
+    mathTP := close - (atrValue * tpMultiplier)
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Close Short", "Short", stop=mathSL, limit=mathTP)
+    enteredThisBar := true
+
+if (strategy.position_size > 0)
+    strategy.exit("Close Long", "Long", stop=mathSL, limit=mathTP)
+
+if (strategy.position_size < 0)
+    strategy.exit("Close Short", "Short", stop=mathSL, limit=mathTP)
+
+// FIX: only clear the levels once a trade has finished. Before, this ran on the signal bar itself
+// (the position is still 0 until the next open), wiped the stop and target to na, and the
+// strategy.exit sent afterwards had no stop or limit -> trades never closed.
+if (strategy.position_size == 0 and not enteredThisBar)
+    mathSL := na
+    mathTP := na
+
+plot(mathSL, color=color.red, style=plot.style_linebr, linewidth=2, title="SL Level")
+plot(mathTP, color=color.green, style=plot.style_linebr, linewidth=2, title="TP Level")

@@ -1,0 +1,598 @@
+//@version=6
+// ═════════════════════════════════════════════════════════════════════════════
+// NQ 1-Minute AI — BUY / SELL / RE-BUY / RE-SELL / CLOSE, any time of day
+// Gradient-boosted model (150 trees) predicting Nasdaq-100 futures direction over the next 60 minutes, trained on every
+// 1-minute bar 2017 → 2026-09-25. Signals only on its most confident forecasts; CLOSE when the forecast fades (max 60 min).
+// Default settings, tested on never-seen quarters ($15 per NQ round trip):
+//   per trade, research 2017–Mar 2026: 877 trades · 56% won · PF 1.09 · avg $+18/NQ
+//   with the daily rules (stop for the day at +$200 / −$600 per NQ): 59% green days · +$2,082/yr per NQ · typical red day −$317 · worst day −$5,749
+//   locked exam Apr–Sep 2026: 62% green days · +$443/day average
+// No setting tested made every day green: the best kept ~60% of days green while still profitable overall.
+// Signals BEFORE the training cutoff line are in-sample and look better than live. For NQ1!/MNQ1! 1-minute charts.
+// Generated 2026-10-02 — do not hand-edit the MODEL block.
+// ═════════════════════════════════════════════════════════════════════════════
+strategy("NQ 1m AI [Strategy]", shorttitle = "NQ AI 1mS", overlay = true, max_labels_count = 500, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.cash_per_contract, commission_value = 7.5, slippage = 0, pyramiding = 0, calc_on_every_tick = false, process_orders_on_close = false)
+// ═════════════════════════════════════════════════════════════════════════════
+// SETTINGS
+// ═════════════════════════════════════════════════════════════════════════════
+grpM      = "Model"
+strict    = input.string("1%", "Signal Strictness", options = ["0.25%", "0.5%", "1%", "2%"], tooltip = "Trade only the model's top x% most confident forecasts (measured on its last 60 training days).", group = grpM)
+exitMode  = input.string("Forecast fades (normal hold)", "Close When", options = ["Forecast fades (strong hold)", "Forecast fades (normal hold)", "Forecast flips", "After 60 min"], tooltip = "Fades: CLOSE as soon as the forecast in your direction weakens below the hold level. Flips: CLOSE when it points the other way. Every trade also closes after 60 minutes.", group = grpM)
+trendOnly = input.bool(true, "Quality Filter: With The 200 EMA Trend", tooltip = "BUY only above the 200 EMA, SELL only below it.", group = grpM)
+grpD      = "Daily Rules (24/7)"
+dayTarget = input.float(200, "Daily Profit Target ($ per NQ, 0 = off)", minval = 0, tooltip = "Once the trading day (18:00 → 18:00 New York) is up this much per NQ contract, no new trades until tomorrow. Tested: raises green days from ~54% to ~59%.", group = grpD)
+dayLimit  = input.float(600, "Daily Loss Limit ($ per NQ)", minval = 50, tooltip = "Once the day is down this much per NQ contract, no new trades until tomorrow.", group = grpD)
+stopPct   = input.float(0.25, "Stop Loss (% of entry price, 0 = off)", minval = 0, step = 0.05, tooltip = "Closes the trade if price moves this % against the entry. Tested at 0.25%: hit 17% of trades, profit factor 1.09 → 1.12, worst trade -$5,749 → -$1,305 per NQ.", group = grpM)
+reWin     = input.int(15, "Re-Entry Window (bars)", minval = 1, tooltip = "A new entry in the same direction within this many bars after a CLOSE is shown as RE-BUY / RE-SELL.", group = grpM)
+allowTf   = input.bool(false, "Allow Other Timeframes (untested)", group = grpM)
+grpV      = "Visuals"
+bullCol   = input.color(#00C853, "Long",  inline = "c", group = grpV)
+bearCol   = input.color(#D50000, "Short", inline = "c", group = grpV)
+exitCol   = input.color(#FFD54F, "Close", inline = "c", group = grpV)
+reCol     = input.color(#00E5FF, "Re-Entry", inline = "c", group = grpV)
+showIS    = input.bool(true, "Show Signals Before Training Cutoff", group = grpV)
+showPanel = input.bool(true, "Show Info Panel", group = grpV)
+
+float THR = strict == "0.25%" ? 0.359932450803 : strict == "0.5%" ? 0.325188620614 : strict == "1%" ? 0.289319483459 : 0.248776084156
+float HOLD_LV = exitMode == "Forecast fades (strong hold)" ? 0.145163036929 : exitMode == "Forecast fades (normal hold)" ? 0.113162045653 : 0.0
+bool  useFade = exitMode != "After 60 min"
+int   MAXH = 60
+int   cutoffT = 1790297880000
+bool  tfOk = timeframe.period == "1" or allowTf
+
+// ═════════════════════════════════════════════════════════════════════════════
+// INPUTS TO THE MODEL — same formulas as the Python training pipeline
+// ═════════════════════════════════════════════════════════════════════════════
+float atrV = ta.atr(14)
+float A    = atrV > 0 ? atrV : na
+float volA = A / close
+float lc   = math.log(close)
+float r1   = lc - nz(lc[1], lc)
+
+rankPrev(float x, int n) =>
+    int cnt = 0
+    for j = 1 to n
+        if x[j] < x
+            cnt += 1
+    cnt / float(n)
+
+retN(int n) => (lc - lc[n]) / (volA * math.sqrt(n))
+
+f_body0  = (close - open) / A
+f_uwick0 = (high - math.max(open, close)) / A
+f_lwick0 = (math.min(open, close) - low) / A
+f_range0 = (high - low) / A
+f_cloc0  = high > low ? (close - low) / (high - low) : na
+f_body1  = (close[1] - open[1]) / A
+f_uwick1 = (high[1] - math.max(open[1], close[1])) / A
+f_lwick1 = (math.min(open[1], close[1]) - low[1]) / A
+f_range1 = (high[1] - low[1]) / A
+f_cloc1  = high[1] > low[1] ? (close[1] - low[1]) / (high[1] - low[1]) : na
+f_body2  = (close[2] - open[2]) / A
+f_uwick2 = (high[2] - math.max(open[2], close[2])) / A
+f_lwick2 = (math.min(open[2], close[2]) - low[2]) / A
+f_range2 = (high[2] - low[2]) / A
+f_cloc2  = high[2] > low[2] ? (close[2] - low[2]) / (high[2] - low[2]) : na
+f_body3  = (close[3] - open[3]) / A
+f_uwick3 = (high[3] - math.max(open[3], close[3])) / A
+f_lwick3 = (math.min(open[3], close[3]) - low[3]) / A
+f_range3 = (high[3] - low[3]) / A
+f_cloc3  = high[3] > low[3] ? (close[3] - low[3]) / (high[3] - low[3]) : na
+f_body4  = (close[4] - open[4]) / A
+f_uwick4 = (high[4] - math.max(open[4], close[4])) / A
+f_lwick4 = (math.min(open[4], close[4]) - low[4]) / A
+f_range4 = (high[4] - low[4]) / A
+f_cloc4  = high[4] > low[4] ? (close[4] - low[4]) / (high[4] - low[4]) : na
+float ab  = math.abs(close - open)
+float uw  = high - math.max(open, close)
+float lw  = math.min(open, close) - low
+float rng = high > low ? high - low : na
+f_p_hammer       = lw > 2 * ab and uw < ab and rng > 0.5 * A ? 1.0 : 0.0
+f_p_star         = uw > 2 * ab and lw < ab and rng > 0.5 * A ? 1.0 : 0.0
+f_p_doji         = ab < 0.1 * rng ? 1.0 : 0.0
+f_p_bull_engulf  = close[1] < open[1] and close > open and close >= open[1] and open <= close[1] ? 1.0 : 0.0
+f_p_bear_engulf  = close[1] > open[1] and close < open and close <= open[1] and open >= close[1] ? 1.0 : 0.0
+f_p_inside       = high < high[1] and low > low[1] ? 1.0 : 0.0
+f_p_outside      = high > high[1] and low < low[1] ? 1.0 : 0.0
+f_p_3up          = close > open and close[1] > open[1] and close[2] > open[2] ? 1.0 : 0.0
+f_p_3down        = close <= open and close[1] <= open[1] and close[2] <= open[2] ? 1.0 : 0.0
+f_p_morning_star = close[2] < open[2] and math.abs(close[1] - open[1]) < 0.3 * A[1] and close > open and close > (open[2] + close[2]) / 2 ? 1.0 : 0.0
+f_p_evening_star = close[2] > open[2] and math.abs(close[1] - open[1]) < 0.3 * A[1] and close < open and close < (open[2] + close[2]) / 2 ? 1.0 : 0.0
+var float f_streak = 0.0
+f_streak := close > open ? (f_streak >= 0 ? f_streak + 1 : 1) : close < open ? (f_streak <= 0 ? f_streak - 1 : -1) : 0
+
+f_ret1   = retN(1)
+f_ret3   = retN(3)
+f_ret6   = retN(6)
+f_ret12  = retN(12)
+f_ret24  = retN(24)
+f_ret48  = retN(48)
+f_ret96  = retN(96)
+f_ret200 = retN(200)
+e20  = ta.ema(close, 20)
+e50  = ta.ema(close, 50)
+e200 = ta.ema(close, 200)
+f_d_ema20     = (close - e20) / A
+f_d_ema50     = (close - e50) / A
+f_d_ema200    = (close - e200) / A
+f_ema50_200   = (e50 - e200) / A
+f_ema50_slope = (e50 - e50[5]) / A
+hi20  = ta.highest(high, 20)
+lo20  = ta.lowest(low, 20)
+hi100 = ta.highest(high, 100)
+lo100 = ta.lowest(low, 100)
+f_pos20    = hi20 > lo20 ? (close - lo20) / (hi20 - lo20) : na
+f_to_hi20  = (hi20 - close) / A
+f_to_lo20  = (close - lo20) / A
+f_pos100   = hi100 > lo100 ? (close - lo100) / (hi100 - lo100) : na
+f_to_hi100 = (hi100 - close) / A
+f_to_lo100 = (close - lo100) / A
+
+f_rsi2  = ta.rsi(close, 2)
+f_rsi7  = ta.rsi(close, 7)
+f_rsi14 = ta.rsi(close, 14)
+hh14    = ta.highest(high, 14)
+ll14    = ta.lowest(low, 14)
+f_stoch = hh14 > ll14 ? 100 * (close - ll14) / (hh14 - ll14) : na
+f_cci   = ta.cci(hlc3, 20)
+bbMid   = ta.sma(close, 20)
+bbSd    = ta.stdev(close, 20)
+f_bb_pctb = bbSd > 0 ? (close - (bbMid - 2 * bbSd)) / (4 * bbSd) : na
+f_z20     = bbSd > 0 ? (close - bbMid) / bbSd : na
+macdL   = ta.ema(close, 12) - ta.ema(close, 26)
+f_macd_hist = (macdL - ta.ema(macdL, 9)) / A
+[diP, diM, adxV] = ta.dmi(14, 14)
+f_di_diff = diP - diM
+f_adx     = adxV
+
+f_atr_pct  = volA
+f_atr_rank = rankPrev(volA, 100)
+f_bbw_rank = rankPrev(bbSd / bbMid, 100)
+f_rv_ratio = ta.stdev(r1, 24) / ta.stdev(r1, 168)
+
+// calendar (UTC, bar open time; Monday = 0)
+f_hour_sin = math.sin(2 * math.pi * hour(time, "UTC") / 24)
+f_hour_cos = math.cos(2 * math.pi * hour(time, "UTC") / 24)
+f_dow      = (dayofweek(time, "UTC") + 5) % 7
+f_minute   = minute(time, "UTC")
+
+// New York session (bar open time, America/New_York; DST handled by TradingView)
+string NYZ  = "America/New_York"
+float  nyMod = hour(time, NYZ) * 60 + minute(time, NYZ)
+int    nyDay = year(time, NYZ) * 10000 + month(time, NYZ) * 100 + dayofmonth(time, NYZ)
+f_ny_minute      = nyMod
+f_ny_dow         = (dayofweek(time, NYZ) + 5) % 7
+f_mins_from_open = nyMod - 570
+f_win_0830 = nyMod >= 510 and nyMod < 525 ? 1.0 : 0.0
+f_win_0930 = nyMod >= 570 and nyMod < 590 ? 1.0 : 0.0
+f_win_1000 = nyMod >= 600 and nyMod < 615 ? 1.0 : 0.0
+f_win_1400 = nyMod >= 840 and nyMod < 860 ? 1.0 : 0.0
+f_rth      = nyMod >= 570 and nyMod < 960 ? 1.0 : 0.0
+
+var int   curDay = na
+var float rthH = na
+var float rthL = na
+var float rthC = na
+var float pdH  = na
+var float pdL  = na
+var float pdC  = na
+var float onH  = na
+var float onL  = na
+var float dOpen = na
+var float orHi = na
+var float orLo = na
+var float ibHi = na
+var float ibLo = na
+var float o5Hi = na
+var float o5Lo = na
+var float twSum = 0.0
+var int   twN   = 0
+if nyDay != curDay
+    if not na(curDay) and not na(rthH)
+        pdH := rthH
+        pdL := rthL
+        pdC := rthC
+    curDay := nyDay
+    rthH := na
+    rthL := na
+    rthC := na
+    onH  := na
+    onL  := na
+    dOpen := na
+    orHi := na
+    orLo := na
+    ibHi := na
+    ibLo := na
+    o5Hi := na
+    o5Lo := na
+    twSum := 0.0
+    twN   := 0
+bool inRth = nyMod >= 570 and nyMod < 960
+if inRth
+    if na(dOpen)
+        dOpen := open
+    rthH := na(rthH) ? high : math.max(rthH, high)
+    rthL := na(rthL) ? low : math.min(rthL, low)
+    rthC := close
+    if nyMod < 600
+        orHi := na(orHi) ? high : math.max(orHi, high)
+        orLo := na(orLo) ? low : math.min(orLo, low)
+    if nyMod < 630
+        ibHi := na(ibHi) ? high : math.max(ibHi, high)
+        ibLo := na(ibLo) ? low : math.min(ibLo, low)
+    if nyMod < 575
+        o5Hi := na(o5Hi) ? high : math.max(o5Hi, high)
+        o5Lo := na(o5Lo) ? low : math.min(o5Lo, low)
+    twSum += hlc3
+    twN   += 1
+else if nyMod < 570
+    onH := na(onH) ? high : math.max(onH, high)
+    onL := na(onL) ? low : math.min(onL, low)
+f_to_pdh      = (pdH - close) / A
+f_to_pdl      = (close - pdL) / A
+f_from_pdc    = (close - pdC) / A
+f_to_onh      = (onH - close) / A
+f_to_onl      = (close - onL) / A
+f_gap         = (dOpen - pdC) / A
+f_or_break_up = nyMod >= 600 ? (close - orHi) / A : na
+f_or_break_dn = nyMod >= 600 ? (orLo - close) / A : na
+f_lvl_ibh     = nyMod >= 630 and nyMod < 960 ? (close - ibHi) / A : na
+f_lvl_ibl     = nyMod >= 630 and nyMod < 960 ? (ibLo - close) / A : na
+f_lvl_or5h    = nyMod >= 575 and nyMod < 960 ? (close - o5Hi) / A : na
+f_lvl_or5l    = nyMod >= 575 and nyMod < 960 ? (o5Lo - close) / A : na
+f_lvl_twap    = twN > 0 and nyMod < 960 ? (close - twSum / twN) / A : na
+
+// ═════════════════════════════════════════════════════════════════════════════
+// MODEL — 150 gradient-boosted trees (depth 3). score = log-odds that price is higher in 60 minutes.
+// ═════════════════════════════════════════════════════════════════════════════
+trees0() =>
+    float s = 0.0
+    s += ((na(f_lvl_or5h) or f_lvl_or5h <= 0.922346740961) ? ((na(f_d_ema200) or f_d_ema200 <= 3.34417688847) ? ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00272890181833 : 0.00139445491683) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.00238336877305 : -0.00755196004032)) : ((not na(f_to_pdh) and f_to_pdh <= -7.78484082222) ? ((na(f_ret200) or f_ret200 <= 0.995546966791) ? 0.00734242047329 : 0.0147479860052) : ((not na(f_atr_pct) and f_atr_pct <= 0.000488304794999) ? -0.0015461408471 : 0.00577077640434)))
+    s += ((na(f_lvl_or5h) or f_lvl_or5h <= 0.192490108311) ? ((na(f_d_ema200) or f_d_ema200 <= 3.34417688847) ? ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00262166716596 : 0.00130867249803) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.00226089293804 : -0.00736356807771)) : ((not na(f_to_pdh) and f_to_pdh <= -7.78484082222) ? ((na(f_ret200) or f_ret200 <= 0.995546966791) ? 0.006876495113 : 0.0140709789386) : ((not na(f_atr_pct) and f_atr_pct <= 0.000488304794999) ? -0.00110330451259 : 0.00497952453532)))
+    s += ((na(f_lvl_or5h) or f_lvl_or5h <= 0.922346740961) ? ((na(f_d_ema200) or f_d_ema200 <= 3.34417688847) ? ((na(f_to_pdh) or f_to_pdh <= 0.230943419039) ? -0.00246308321695 : 0.00125946869638) : ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? 0.000267236344438 : -0.00521650287813)) : ((na(f_from_pdc) or f_from_pdc <= 14.0949625969) ? ((na(f_ema50_200) or f_ema50_200 <= 2.45876729488) ? 0.00475693756184 : -0.00286534970767) : ((not na(f_to_pdh) and f_to_pdh <= 14.6935734749) ? 0.00997680370261 : -0.0194220443676)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_onh) and f_to_onh <= -3.41316783428) ? ((na(f_from_pdc) or f_from_pdc <= 10.7968525887) ? -0.00102358849352 : 0.00944426018533) : ((not na(f_lvl_or5h) and f_lvl_or5h <= 7.17585396767) ? 0.00225096323931 : -0.0059321961976)) : ((na(f_ret96) or f_ret96 <= 0.369541481137) ? ((na(f_atr_pct) or f_atr_pct <= 0.000880394160049) ? 0.00077506348403 : -0.0055346922575) : ((na(f_ret200) or f_ret200 <= 0.625030428171) ? -0.00169340329999 : -0.00579321360992)))
+    s += ((na(f_lvl_or5h) or f_lvl_or5h <= 0.192490108311) ? ((na(f_d_ema200) or f_d_ema200 <= 3.34417688847) ? ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00239542144275 : 0.00116749710614) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.00180804288156 : -0.00663870934042)) : ((not na(f_to_pdh) and f_to_pdh <= -3.41263687611) ? ((not na(f_from_pdc) and f_from_pdc <= 9.78651189804) ? -0.00161282571088 : 0.00893675752745) : ((na(f_to_pdl) or f_to_pdl <= -10.9736495018) ? -0.0162633185313 : 0.00181639354559)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_onh) and f_to_onh <= -3.41316783428) ? ((na(f_from_pdc) or f_from_pdc <= 10.7968525887) ? -0.0010473826409 : 0.00862005115767) : ((not na(f_gap) and f_gap <= 5.03082871437) ? 0.00301159976061 : -0.00181891562163)) : ((na(f_ret96) or f_ret96 <= 0.369541481137) ? ((na(f_atr_pct) or f_atr_pct <= 0.000814568629721) ? 0.000772989439717 : -0.0047627175512) : ((na(f_ret200) or f_ret200 <= 0.625030428171) ? -0.00153002766119 : -0.00533785238289)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_onh) and f_to_onh <= -3.41316783428) ? ((na(f_from_pdc) or f_from_pdc <= 10.7968525887) ? -0.000994989841988 : 0.00819441944045) : ((not na(f_lvl_or5h) and f_lvl_or5h <= 7.17585396767) ? 0.00203263705796 : -0.00588118947644)) : ((na(f_d_ema200) or f_d_ema200 <= 4.91722130775) ? ((not na(f_to_pdh) and f_to_pdh <= 1.34197348356) ? -0.00239969527256 : 0.000767887893585) : ((na(f_to_onh) or f_to_onh <= -3.41316783428) ? 0.000267748888657 : -0.00650830250216)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_onh) and f_to_onh <= -3.41316783428) ? ((na(f_from_pdc) or f_from_pdc <= 10.7968525887) ? -0.000945219357258 : 0.0077898304605) : ((not na(f_gap) and f_gap <= 5.03082871437) ? 0.0027997228678 : -0.00181196092826)) : ((na(f_ret96) or f_ret96 <= 0.369541481137) ? ((not na(f_to_onh) and f_to_onh <= -42.3705730438) ? 0.00887989783397 : 0.00010854079924) : ((na(f_hour_cos) or f_hour_cos <= 0.915975600481) ? -0.0039543273765 : 0.000415059709314)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_onh) and f_to_onh <= -3.41316783428) ? ((not na(f_to_pdh) and f_to_pdh <= -6.24707007408) ? 0.00841388321514 : 0.00140222701984) : ((not na(f_to_onl) and f_to_onl <= 13.9685301781) ? 0.00238288290094 : -0.00269019180537)) : ((na(f_d_ema50) or f_d_ema50 <= 0.806813150644) ? ((na(f_atr_pct) or f_atr_pct <= 0.000814568629721) ? 0.000941473785542 : -0.0049806012216) : ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? -0.0152696679212 : -0.00245021274175)))
+    s += ((na(f_lvl_or5h) or f_lvl_or5h <= 0.192490108311) ? ((na(f_d_ema50) or f_d_ema50 <= 1.00027924776) ? ((na(f_atr_pct) or f_atr_pct <= 0.000814568629721) ? 0.000977842930509 : -0.0030550544896) : ((na(f_ret200) or f_ret200 <= 0.625030428171) ? -0.00130964017078 : -0.00480610729386)) : ((not na(f_to_pdh) and f_to_pdh <= -3.41263687611) ? ((na(f_atr_pct) or f_atr_pct <= 0.000508701225044) ? 0.00420962237613 : 0.010923078704) : ((na(f_to_pdl) or f_to_pdl <= -10.9736495018) ? -0.0158245950531 : 0.0013446347984)))
+    s
+
+trees1() =>
+    float s = 0.0
+    s += ((na(f_to_onh) or f_to_onh <= -3.41316783428) ? ((not na(f_from_pdc) and f_from_pdc <= 1.91495066881) ? ((na(f_atr_pct) or f_atr_pct <= 0.000363307262887) ? -0.00871407880876 : 0.00292861438774) : ((not na(f_di_diff) and f_di_diff <= -0.564365178347) ? 0.0070343982635 : 0.00186408174436)) : ((na(f_d_ema200) or f_d_ema200 <= 7.08198809624) ? ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00351986353508 : 0.000803389967909) : ((na(f_ny_minute) or f_ny_minute <= 1397.00006104) ? -0.0077998689664 : -0.0276821813829)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_onh) and f_to_onh <= -10.1463685036) ? ((not na(f_or_break_up) and f_or_break_up <= 24.1493387222) ? 0.00878664155328 : -0.000958690368102) : ((not na(f_to_onl) and f_to_onl <= 46.9696331024) ? 0.00166100240823 : -0.0272611917704)) : ((na(f_ret96) or f_ret96 <= 0.275545462966) ? ((na(f_atr_pct) or f_atr_pct <= 0.000880394160049) ? 0.00078503434365 : -0.00489104355915) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.00111936728351 : -0.0046472270779)))
+    s += ((na(f_to_onh) or f_to_onh <= -3.41316783428) ? ((not na(f_from_pdc) and f_from_pdc <= 1.91495066881) ? ((na(f_atr_pct) or f_atr_pct <= 0.000363307262887) ? -0.00828470754068 : 0.00279760914948) : ((na(f_ny_dow) or f_ny_dow <= 3.50000011921) ? 0.00225246766794 : 0.007956325971)) : ((na(f_d_ema200) or f_d_ema200 <= 7.08198809624) ? ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00334709601472 : 0.000768866688404) : ((not na(f_to_pdl) and f_to_pdl <= -10.9736495018) ? -0.0194596210154 : -0.00703431191365)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_pdh) and f_to_pdh <= -9.48038339615) ? ((not na(f_ret96) and f_ret96 <= -0.727315157652) ? -0.0200139001697 : 0.00585715488338) : ((not na(f_pos100) and f_pos100 <= 0.419627204537) ? 0.00431585897206 : -0.00010985793031)) : ((na(f_d_ema200) or f_d_ema200 <= 4.62704110146) ? ((not na(f_lvl_or5h) and f_lvl_or5h <= -18.1676931381) ? -0.00779556913857 : 0.000320843710099) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.00133257786583 : -0.00678251403338)))
+    s += ((na(f_ema50_slope) or f_ema50_slope <= 0.160205028951) ? ((na(f_to_onh) or f_to_onh <= -10.1463685036) ? ((not na(f_ny_minute) and f_ny_minute <= 1166.00006104) ? 0.0103181529893 : 0.00148395197496) : ((na(f_to_pdh) or f_to_pdh <= 0.230943419039) ? -0.00291461279981 : 0.00126280676584)) : ((not na(f_lvl_or5l) and f_lvl_or5l <= -5.0061480999) ? ((na(f_atr_pct) or f_atr_pct <= 0.000488304794999) ? -0.000746689891836 : 0.0057382439523) : ((not na(f_lvl_or5h) and f_lvl_or5h <= -13.842895031) ? -0.0122795567738 : -0.00184466059982)))
+    s += ((na(f_to_onh) or f_to_onh <= -3.41316783428) ? ((not na(f_from_pdc) and f_from_pdc <= 1.91495066881) ? ((not na(f_to_pdh) and f_to_pdh <= 16.744679451) ? -0.011803009916 : -0.000624550266407) : ((na(f_ny_dow) or f_ny_dow <= 3.50000011921) ? 0.00205060658171 : 0.00752784452746)) : ((na(f_d_ema200) or f_d_ema200 <= 7.08198809624) ? ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00308009167308 : 0.000712946126101) : ((na(f_or_break_up) or f_or_break_up <= 24.1493387222) ? -0.00678743147308 : -0.0306875885296)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_pdh) and f_to_pdh <= 8.6230301857) ? ((na(f_atr_pct) or f_atr_pct <= 0.000488304794999) ? 0.00102735504728 : 0.00580756255246) : ((not na(f_pos100) and f_pos100 <= 0.366254463792) ? 0.00432264255901 : -0.00209315719091)) : ((na(f_ret96) or f_ret96 <= 0.369541481137) ? ((not na(f_to_onh) and f_to_onh <= -42.3705730438) ? 0.00794392816712 : 7.26525510524e-05) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.368130519986) ? 0.00411104147715 : -0.00275100549081)))
+    s += ((na(f_di_diff) or f_di_diff <= 2.26569616795) ? ((na(f_to_onh) or f_to_onh <= -10.1463685036) ? ((not na(f_ny_minute) and f_ny_minute <= 1166.00006104) ? 0.00910273907749 : 0.00183562776525) : ((na(f_to_pdh) or f_to_pdh <= 0.230943419039) ? -0.00225629991519 : 0.00108624090233)) : ((na(f_lvl_or5h) or f_lvl_or5h <= -2.50405156612) ? ((na(f_ret200) or f_ret200 <= 0.625030428171) ? -0.000879004029409 : -0.00379740658772) : ((na(f_atr_pct) or f_atr_pct <= 0.000488304794999) ? -0.00143017478187 : 0.00457649622462)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((na(f_to_pdl) or f_to_pdl <= 44.3536167145) ? ((not na(f_gap) and f_gap <= -14.0795674324) ? -0.0026601283349 : 0.00124720422937) : ((na(f_ny_minute) or f_ny_minute <= 612.000030518) ? -0.00368740592425 : 0.00118475712578)) : ((not na(f_to_pdh) and f_to_pdh <= 2.40235722065) ? 0.0260649538381 : ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? -0.00708355394035 : -0.0227439330215)))
+    s += ((na(f_ret48) or f_ret48 <= 0.314648523927) ? ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((na(f_to_pdl) or f_to_pdl <= 48.394536972) ? 0.00154675733493 : -0.000895132174662) : ((not na(f_gap) and f_gap <= 22.5081682205) ? -0.00840856838059 : 0.0268746130301)) : ((na(f_lvl_or5h) or f_lvl_or5h <= 0.192490108311) ? ((na(f_atr_pct) or f_atr_pct <= 0.000272061457508) ? -0.000774750519442 : -0.00371968023554) : ((not na(f_to_onl) and f_to_onl <= 55.0097789764) ? 0.0022532096705 : -0.0134844292493)))
+    s
+
+trees2() =>
+    float s = 0.0
+    s += ((na(f_ret24) or f_ret24 <= 0.296804532409) ? ((na(f_to_onh) or f_to_onh <= -10.1463685036) ? ((not na(f_from_pdc) and f_from_pdc <= 3.52115619183) ? -0.00249736153108 : 0.00535155209955) : ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00254560851002 : 0.00101130148555)) : ((na(f_lvl_or5h) or f_lvl_or5h <= -2.50405156612) ? ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? -0.0125168298515 : -0.00181953198103) : ((not na(f_dow) and f_dow <= 0.500000029802) ? 0.00696192446578 : 6.30607079564e-06)))
+    s += ((na(f_ret48) or f_ret48 <= 0.507608443499) ? ((na(f_lvl_ibh) or f_lvl_ibh <= -2.3955668211) ? ((na(f_atr_pct) or f_atr_pct <= 0.000814568629721) ? 0.000546151026869 : -0.00313289855634) : ((not na(f_gap) and f_gap <= -14.0795674324) ? -0.0047116101075 : 0.00476986064938)) : ((na(f_to_onh) or f_to_onh <= -3.41316783428) ? ((na(f_from_pdc) or f_from_pdc <= -1.33327370882) ? -0.0114198778222 : 0.00178216319526) : ((na(f_ema50_200) or f_ema50_200 <= 4.13073945045) ? -0.00129995155648 : -0.00685573731444)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((na(f_to_pdl) or f_to_pdl <= 44.3536167145) ? ((not na(f_gap) and f_gap <= -14.0795674324) ? -0.00250745813902 : 0.00115463413908) : ((not na(f_gap) and f_gap <= 38.5762882233) ? 0.00179254043543 : -0.00288677245175)) : ((not na(f_to_pdh) and f_to_pdh <= 2.40235722065) ? 0.0243584514024 : ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? -0.00639689334677 : -0.0210686769952)))
+    s += ((na(f_di_diff) or f_di_diff <= 2.26569616795) ? ((na(f_to_onh) or f_to_onh <= -3.41316783428) ? ((not na(f_from_pdc) and f_from_pdc <= 0.293355420232) ? -0.00235869569556 : 0.00487613720227) : ((na(f_to_pdh) or f_to_pdh <= 0.230943419039) ? -0.00287944479012 : 0.00101965444015)) : ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000103333983134) ? -0.0327112885383 : -0.00817120313206) : ((na(f_to_pdl) or f_to_pdl <= 42.5248355865) ? 0.000127450463139 : -0.00240089200245)))
+    s += ((na(f_ret96) or f_ret96 <= 0.369541481137) ? ((not na(f_to_onh) and f_to_onh <= -10.1463685036) ? ((na(f_hour_cos) or f_hour_cos <= 0.786566108465) ? 0.00907501064281 : -0.000179837000062) : ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00185930635342 : 0.00083973456469)) : ((not na(f_lvl_or5l) and f_lvl_or5l <= -2.33256137371) ? ((na(f_gap) or f_gap <= 12.6331877708) ? -0.000432330903687 : 0.00718849187053) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.000659727420931 : -0.00385365062695)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((na(f_ret24) or f_ret24 <= 0.296804532409) ? ((not na(f_ret200) and f_ret200 <= -0.694998413324) ? 0.00315720563181 : 0.000280964273605) : ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? -0.0115099043489 : -0.00095309477053)) : ((not na(f_to_pdh) and f_to_pdh <= 2.40235722065) ? 0.0233348537616 : ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? -0.00613226801749 : -0.0200895803877)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? ((not na(f_or_break_up) and f_or_break_up <= -18.2546224594) ? -0.00513611174997 : 0.00309520096857) : ((not na(f_to_pdh) and f_to_pdh <= 15.7032666206) ? -0.00638234408105 : 0.00149288221688)) : ((na(f_d_ema200) or f_d_ema200 <= 1.79090899229) ? ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? 0.000509702552816 : -0.00792240624498) : ((na(f_to_onh) or f_to_onh <= 3.61586153507) ? -0.000487140730381 : -0.0037354832003)))
+    s += ((not na(f_lvl_or5l) and f_lvl_or5l <= 3.94196856022) ? ((not na(f_to_pdh) and f_to_pdh <= 8.6230301857) ? ((not na(f_from_pdc) and f_from_pdc <= 0.293355420232) ? 0.00881227112764 : 0.00180693755869) : ((not na(f_gap) and f_gap <= 20.6806287766) ? 6.33387521666e-05 : -0.0201104496396)) : ((na(f_d_ema200) or f_d_ema200 <= 4.91722130775) ? ((not na(f_lvl_or5h) and f_lvl_or5h <= -10.0662884712) ? -0.00365034006509 : 0.000348993435547) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.000782011193207 : -0.00568596628157)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_ny_minute) and f_ny_minute <= 148.000007629) ? ((not na(f_to_pdh) and f_to_pdh <= -53.8147258759) ? 0.0241110455148 : -0.00421010742554) : ((not na(f_to_pdh) and f_to_pdh <= 43.2129917145) ? 0.00151980181801 : 0.00598887016804)) : ((na(f_di_diff) or f_di_diff <= 2.26569616795) ? ((na(f_to_onh) or f_to_onh <= -23.3327627182) ? 0.00511969561639 : -9.22766484322e-06) : ((na(f_lvl_or5h) or f_lvl_or5h <= 33.945608139) ? -0.00123697635938 : -0.0185642552691)))
+    s += ((na(f_lvl_or5h) or f_lvl_or5h <= 0.922346740961) ? ((na(f_ret200) or f_ret200 <= 0.625030428171) ? ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? 0.000332589928032 : -0.00654498822714) : ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? 0.00185989292338 : -0.00360918699281)) : ((na(f_gap) or f_gap <= -10.4330534935) ? ((na(f_dow) or f_dow <= 2.50000011921) ? 0.00166972403312 : -0.00990439900377) : ((not na(f_to_pdh) and f_to_pdh <= 14.6935734749) ? 0.00422414591723 : -0.00473024041775)))
+    s
+
+trees3() =>
+    float s = 0.0
+    s += ((na(f_to_pdl) or f_to_pdl <= 44.3536167145) ? ((not na(f_lvl_or5h) and f_lvl_or5h <= -10.0662884712) ? ((na(f_atr_pct) or f_atr_pct <= 0.000880394160049) ? -0.000564362203511 : -0.0128654191102) : ((na(f_d_ema200) or f_d_ema200 <= 8.13699960709) ? 0.00110525739646 : -0.00385166636931)) : ((not na(f_gap) and f_gap <= 38.5762882233) ? ((not na(f_ema50_200) and f_ema50_200 <= -1.97470527887) ? 0.00928146037622 : 0.000764283744599) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? -0.00151097654802 : -0.00635896771441)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_to_pdh) and f_to_pdh <= -75.7257957458) ? ((na(f_atr_rank) or f_atr_rank <= 0.250000014901) ? 0.0132240138638 : 0.0397157575132) : ((not na(f_ny_minute) and f_ny_minute <= 169.000007629) ? -0.0033700122457 : 0.0020914443513)) : ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000142566343129) ? -0.0213008282307 : -0.0014972560116) : ((not na(f_ema50_200) and f_ema50_200 <= -3.46566045284) ? 0.00204886905498 : -0.000585551538918)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_hour_sin) and f_hour_sin <= -0.603553384542) ? ((not na(f_atr_rank) and f_atr_rank <= 0.0500000026077) ? -0.00141049007537 : 0.00285078166175) : ((na(f_to_pdl) or f_to_pdl <= -4.37268424034) ? 0.00244881192884 : -0.000750825809474)) : ((not na(f_lvl_ibh) and f_lvl_ibh <= -10.99715662) ? ((not na(f_to_lo100) and f_to_lo100 <= 0.988311320543) ? -0.00437157690296 : -0.0194212454402) : ((not na(f_gap) and f_gap <= -3.29669463634) ? -0.00792203799976 : 0.00268523379859)))
+    s += ((na(f_ret24) or f_ret24 <= 0.100091848522) ? ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? ((not na(f_from_pdc) and f_from_pdc <= 1.91495066881) ? -0.0020216887014 : 0.00548831375998) : ((na(f_from_pdc) or f_from_pdc <= 6.00423169136) ? 0.00120523520947 : -0.00146695203552)) : ((not na(f_to_onl) and f_to_onl <= -25.366900444) ? ((na(f_ny_minute) or f_ny_minute <= 1273.00006104) ? -0.0128849013191 : -0.00152522347998) : ((na(f_to_pdl) or f_to_pdl <= 74.3892478943) ? -0.000170572852461 : -0.00285168850308)))
+    s += ((na(f_ret48) or f_ret48 <= 0.314648523927) ? ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_to_pdl) or f_to_pdl <= 50.6504421234) ? 0.00143682720758 : -0.000839487137508) : ((not na(f_lvl_ibh) and f_lvl_ibh <= -10.99715662) ? -0.0134461070762 : -0.000313029214733)) : ((not na(f_lvl_or5h) and f_lvl_or5h <= -13.842895031) ? ((not na(f_to_pdl) and f_to_pdl <= -1.01256197691) ? 0.00189014803217 : -0.023407638955) : ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? -0.0111093854669 : -0.000701227410161)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_to_pdh) and f_to_pdh <= -75.7257957458) ? ((na(f_atr_rank) or f_atr_rank <= 0.250000014901) ? 0.012650779686 : 0.0379498821897) : ((not na(f_ny_minute) and f_ny_minute <= 148.000007629) ? -0.00352171965311 : 0.00193343369697)) : ((na(f_ema50_200) or f_ema50_200 <= 2.28937828541) ? ((na(f_to_onh) or f_to_onh <= 6.16671967506) ? 0.00167005263314 : -0.000846910655851) : ((na(f_gap) or f_gap <= 12.6331877708) ? -0.00272541278569 : 0.00373636373294)))
+    s += ((na(f_lvl_or5h) or f_lvl_or5h <= 0.922346740961) ? ((na(f_ret200) or f_ret200 <= 0.625030428171) ? ((not na(f_or_break_dn) and f_or_break_dn <= -90.1098136902) ? 0.00875503018362 : 8.87584927709e-05) : ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? 0.00173537752142 : -0.00323586006622)) : ((na(f_gap) or f_gap <= -10.4330534935) ? ((na(f_dow) or f_dow <= 2.50000011921) ? 0.00148001651577 : -0.00937201620828) : ((na(f_atr_pct) or f_atr_pct <= 0.000508701225044) ? 0.000847365958495 : 0.00617873800013)))
+    s += ((na(f_ret24) or f_ret24 <= 0.296804532409) ? ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? ((not na(f_from_pdc) and f_from_pdc <= 3.52115619183) ? -0.0026244087233 : 0.00450849782183) : ((not na(f_to_pdh) and f_to_pdh <= 0.230943419039) ? -0.00197064410544 : 0.000826112489367)) : ((not na(f_lvl_or5h) and f_lvl_or5h <= -13.842895031) ? ((na(f_to_pdl) or f_to_pdl <= -10.9736495018) ? 0.00289085571289 : -0.0131855741204) : ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? -0.00995041675948 : -0.000684298307172)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_to_pdl) or f_to_pdl <= 44.3536167145) ? ((not na(f_gap) and f_gap <= -34.8080615997) ? -0.00502742696994 : 0.000996193454817) : ((not na(f_gap) and f_gap <= 38.5762882233) ? 0.00148916031139 : -0.00227704253696)) : ((not na(f_lvl_ibh) and f_lvl_ibh <= -10.99715662) ? ((not na(f_to_pdh) and f_to_pdh <= 40.7048358917) ? -0.015570242933 : 0.0109350842326) : ((not na(f_gap) and f_gap <= -3.29669463634) ? -0.00756154425334 : 0.00249403945463)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_to_pdh) and f_to_pdh <= -75.7257957458) ? ((not na(f_to_onl) and f_to_onl <= 83.0382423401) ? 0.0275852354546 : 0.00369026536131) : ((not na(f_ny_minute) and f_ny_minute <= 169.000007629) ? -0.00294274114455 : 0.00187468521847)) : ((not na(f_to_onl) and f_to_onl <= -25.366900444) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000142566343129) ? -0.0146718678847 : -0.00165674734733) : ((not na(f_ema50_200) and f_ema50_200 <= -3.46566045284) ? 0.00247373001882 : -0.000543825661365)))
+    s
+
+trees4() =>
+    float s = 0.0
+    s += ((na(f_ret48) or f_ret48 <= 0.507608443499) ? ((na(f_lvl_ibh) or f_lvl_ibh <= -2.3955668211) ? ((na(f_atr_pct) or f_atr_pct <= 0.000814568629721) ? 0.000438865485337 : -0.00277258280925) : ((not na(f_to_onh) and f_to_onh <= 21.7138643265) ? 0.00307185339085 : -0.0312045729102)) : ((na(f_to_pdl) or f_to_pdl <= 181.413642883) ? ((na(f_to_onl) or f_to_onl <= 55.0097789764) ? -0.000982756798732 : -0.00624973397354) : ((not na(f_ny_minute) and f_ny_minute <= 1166.00006104) ? -0.00544927684588 : 0.0129177325159)))
+    s += ((not na(f_lvl_or5h) and f_lvl_or5h <= -18.1676931381) ? ((not na(f_gap) and f_gap <= 24.6330785751) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000198298068426) ? -0.0368787579623 : -0.00555994986448) : 0.0249122211881) : ((na(f_to_pdl) or f_to_pdl <= 42.5248355865) ? ((not na(f_or_break_dn) and f_or_break_dn <= -28.7763109207) ? -0.00494472132055 : 0.000812082953189) : ((not na(f_gap) and f_gap <= 38.5762882233) ? 0.00134406418494 : -0.00216543170981)))
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((na(f_atr_pct) or f_atr_pct <= 0.000339588979841) ? ((not na(f_gap) and f_gap <= -3.89714276791) ? 0.0267611557167 : 0.00480061590103) : -0.0307966818205) : ((not na(f_to_pdl) and f_to_pdl <= 57.9839687347) ? ((na(f_to_onh) or f_to_onh <= 8.4168381691) ? 0.00114158154797 : -0.000799217205633) : ((not na(f_ema50_200) and f_ema50_200 <= -4.06131720543) ? 0.00968950213373 : -0.00190604483054)))
+    s += ((na(f_ret24) or f_ret24 <= 0.100091848522) ? ((not na(f_ret200) and f_ret200 <= -0.694998413324) ? ((na(f_hour_sin) or f_hour_sin <= 0.129409529269) ? 0.000219394244868 : 0.00537886374666) : ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? 0.00342427963071 : -0.000349288971887)) : ((na(f_hour_cos) or f_hour_cos <= 0.129409529269) ? ((not na(f_from_pdc) and f_from_pdc <= -2.99950444698) ? 0.00251792431435 : -0.00101755418458) : ((not na(f_to_pdl) and f_to_pdl <= 181.413642883) ? -0.00212492451972 : 0.00521021699148)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_hour_sin) and f_hour_sin <= -0.603553384542) ? ((not na(f_atr_rank) and f_atr_rank <= 0.110000003129) ? -0.000864031346128 : 0.00279275537539) : ((na(f_to_pdl) or f_to_pdl <= -4.37268424034) ? 0.0023025505944 : -0.000677247848894)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((not na(f_hour_sin) and f_hour_sin <= -0.915975540876) ? -0.0186680797479 : -0.00547892274562) : ((not na(f_lvl_ibh) and f_lvl_ibh <= -9.77529382706) ? -0.00946671591285 : 0.00264204877528)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_to_pdh) and f_to_pdh <= -75.7257957458) ? ((na(f_ema50_200) or f_ema50_200 <= 6.51115632057) ? 0.0270111179963 : 0.00390985627882) : ((not na(f_to_pdh) and f_to_pdh <= 43.2129917145) ? 0.000441186746797 : 0.00441498022556)) : ((na(f_lvl_ibh) or f_lvl_ibh <= 11.4822421074) ? ((na(f_ema50_200) or f_ema50_200 <= 2.12502300739) ? 0.000125130648863 : -0.00175776017404) : ((not na(f_gap) and f_gap <= -9.38977766037) ? -0.00841798858743 : 0.00709165912673)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 14.2640309334) ? ((na(f_ret96) or f_ret96 <= 0.369541481137) ? ((na(f_lvl_ibh) or f_lvl_ibh <= 1.24403625727) ? 0.000366623840372 : 0.00489389962647) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.368130519986) ? 0.00452639296278 : -0.00110685963559)) : ((not na(f_gap) and f_gap <= 24.6330785751) ? ((na(f_rv_ratio) or f_rv_ratio <= 0.904757767916) ? -0.00927314948884 : 0.000341735589166) : 0.0209710489172))
+    s += ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000142566343129) ? ((na(f_rv_ratio) or f_rv_ratio <= 0.832814127207) ? -0.022254219908 : 0.00525929800319) : ((not na(f_ret48) and f_ret48 <= -0.593455523252) ? 0.0140119156991 : -0.00516134723793)) : ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_lvl_or5l) or f_lvl_or5l <= 3.40662181377) ? 0.00284052106751 : -0.00308353170059) : ((na(f_lvl_or5h) or f_lvl_or5h <= -1.50410145521) ? -0.000597044869163 : 0.00161851008246)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_hour_sin) and f_hour_sin <= -0.603553384542) ? ((not na(f_to_onh) and f_to_onh <= 42.9281406403) ? 0.00158248731535 : -0.0157201993288) : ((na(f_from_pdc) or f_from_pdc <= -2.99950444698) ? 0.000904323499735 : -0.000973841332946)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((not na(f_hour_sin) and f_hour_sin <= -0.915975540876) ? -0.0177298090896 : -0.00525687153473) : ((not na(f_lvl_ibh) and f_lvl_ibh <= -9.77529382706) ? -0.00889692625789 : 0.00247676789575)))
+    s += ((not na(f_gap) and f_gap <= -34.8080615997) ? ((not na(f_from_pdc) and f_from_pdc <= -24.5624418259) ? ((not na(f_to_onl) and f_to_onl <= 6.22133088112) ? -0.00657445152328 : 0.00729329836776) : ((not na(f_to_pdl) and f_to_pdl <= 55.3583545685) ? -0.0158565678371 : 0.000602892020774)) : ((na(f_to_onh) or f_to_onh <= -3.41316783428) ? ((not na(f_from_pdc) and f_from_pdc <= -1.33327370882) ? -0.00440828144979 : 0.00227139009883) : ((na(f_from_pdc) or f_from_pdc <= 5.14869809151) ? 0.000736245824246 : -0.00176679994821)))
+    s
+
+trees5() =>
+    float s = 0.0
+    s += ((na(f_ret24) or f_ret24 <= 0.296804532409) ? ((not na(f_ret200) and f_ret200 <= -0.694998413324) ? ((na(f_hour_sin) or f_hour_sin <= 0.129409529269) ? -0.000195108873972 : 0.00470148131035) : ((na(f_to_onh) or f_to_onh <= 4.83869671822) ? 0.00120877728795 : -0.000827399913028)) : ((not na(f_or_break_dn) and f_or_break_dn <= -34.1664333344) ? ((not na(f_atr_pct) and f_atr_pct <= 9.59131175478e-05) ? 0.0074943985965 : -0.00587211345649) : ((not na(f_to_onh) and f_to_onh <= -10.1463685036) ? 0.00399735854683 : -0.000827929473035)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? ((na(f_hour_cos) or f_hour_cos <= 0.915975600481) ? 0.00279776248169 : -0.00149652779787) : ((na(f_to_lo100) or f_to_lo100 <= 11.2314019203) ? -0.000209610848845 : -0.0121198230619)) : ((not na(f_uwick4) and f_uwick4 <= 0.0796519778669) ? ((not na(f_to_onl) and f_to_onl <= -25.366900444) ? -0.00585003792351 : 0.000965501510892) : ((not na(f_gap) and f_gap <= -34.8080615997) ? -0.00608198899924 : -0.000631967394413)))
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((na(f_atr_pct) or f_atr_pct <= 0.000339588979841) ? ((na(f_gap) or f_gap <= -3.29669463634) ? 0.0175766528817 : 0.00324108577503) : -0.029410311989) : ((not na(f_to_pdl) and f_to_pdl <= 57.9839687347) ? ((na(f_to_onh) or f_to_onh <= 8.4168381691) ? 0.00105881555333 : -0.000780452044296) : ((not na(f_ema50_200) and f_ema50_200 <= -4.42078280449) ? 0.0106045778159 : -0.00167175976508)))
+    s += ((na(f_ret48) or f_ret48 <= 0.22754497081) ? ((na(f_atr_pct) or f_atr_pct <= 0.000814568629721) ? ((not na(f_ret200) and f_ret200 <= -0.694998413324) ? 0.00301643620657 : 0.000254924679354) : ((not na(f_lvl_twap) and f_lvl_twap <= -1.86760705709) ? -0.00710657543059 : 0.00233535327894)) : ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? ((na(f_ny_minute) or f_ny_minute <= 1356.00006104) ? -0.0146172898418 : 0.000851106512908) : ((not na(f_lvl_or5h) and f_lvl_or5h <= -13.842895031) ? -0.0084022958497 : -0.00049032941919)))
+    s += ((na(f_ret24) or f_ret24 <= 0.100091848522) ? ((na(f_to_onh) or f_to_onh <= -23.3327627182) ? ((not na(f_from_pdc) and f_from_pdc <= 1.91495066881) ? -0.00210493114328 : 0.00528649589922) : ((not na(f_ret200) and f_ret200 <= -0.694998413324) ? 0.00247179052647 : -0.000254246009344)) : ((not na(f_ret200) and f_ret200 <= -1.17560046911) ? ((na(f_to_onl) or f_to_onl <= -25.366900444) ? -0.0126665010451 : -0.00224768230943) : ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? 0.000167311940324 : -0.00167513070561)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_gap) or f_gap <= 27.1245412827) ? 0.0019913108619 : -0.0215328260454) : ((na(f_lvl_or5h) or f_lvl_or5h <= -1.50410145521) ? -0.000485082566421 : 0.00175835248152)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((na(f_to_onh) or f_to_onh <= 21.7138643265) ? -0.0059371215724 : -0.0213228673993) : ((not na(f_lvl_ibh) and f_lvl_ibh <= -9.77529382706) ? -0.00815613568786 : 0.00233269303016)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_hour_cos) and f_hour_cos <= -0.129409514368) ? ((not na(f_rv_ratio) and f_rv_ratio <= 0.844434946775) ? 0.0061731051896 : 0.000838850805191) : ((not na(f_to_pdh) and f_to_pdh <= 43.2129917145) ? -0.00137850490715 : 0.00370207187386)) : ((not na(f_uwick4) and f_uwick4 <= 0.0796519778669) ? ((not na(f_to_onl) and f_to_onl <= -25.366900444) ? -0.00543084991397 : 0.00091281343606) : ((not na(f_gap) and f_gap <= -34.8080615997) ? -0.005792808213 : -0.000597915057394)))
+    s += ((na(f_ret96) or f_ret96 <= 0.401394978166) ? ((not na(f_or_break_dn) and f_or_break_dn <= -90.1098136902) ? ((na(f_to_pdl) or f_to_pdl <= 66.9999885559) ? 0.0273307677174 : 0.00603132510155) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.470324888825) ? -0.00345472895322 : 0.000498600514685)) : ((na(f_to_onh) or f_to_onh <= 8.4168381691) ? ((not na(f_to_pdl) and f_to_pdl <= 57.9839687347) ? 0.000733237222381 : -0.00231060862501) : ((na(f_hour_cos) or f_hour_cos <= 0.982962936163) ? -0.00465028029702 : 0.0086981885228)))
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((na(f_atr_pct) or f_atr_pct <= 0.000339588979841) ? ((not na(f_gap) and f_gap <= -3.89714276791) ? 0.024433737002 : 0.0041022812776) : -0.0279427370459) : ((not na(f_to_pdl) and f_to_pdl <= 44.3536167145) ? ((not na(f_to_pdh) and f_to_pdh <= -9.48038339615) ? 0.00490598053674 : 0.000192396267547) : ((not na(f_ema50_200) and f_ema50_200 <= -4.06131720543) ? 0.00731597236527 : -0.00130996433036)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_gap) or f_gap <= 27.1245412827) ? 0.00190348409979 : -0.020315955592) : ((not na(f_hour_sin) and f_hour_sin <= -0.603553384542) ? 0.00120525339474 : -0.000569163757527)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((not na(f_hour_sin) and f_hour_sin <= -0.915975540876) ? -0.0162991450134 : -0.0046173339823) : ((na(f_hour_sin) or f_hour_sin <= 0.915975600481) ? -0.000227794159009 : 0.0226425560695)))
+    s
+
+trees6() =>
+    float s = 0.0
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((na(f_ret96) or f_ret96 <= 0.894847363234) ? ((na(f_to_pdl) or f_to_pdl <= -4.37268424034) ? 0.00198130085989 : 1.10889132453e-05) : ((na(f_gap) or f_gap <= 12.6331877708) ? -0.00248770557891 : 0.00338299983705)) : ((not na(f_to_pdh) and f_to_pdh <= 2.40235722065) ? 0.0230762806707 : ((not na(f_lwick1) and f_lwick1 <= 0.146265096962) ? -1.49567084646e-05 : -0.010103587689)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_to_pdh) and f_to_pdh <= -75.7257957458) ? ((not na(f_ret1) and f_ret1 <= -0.010032448452) ? 0.0050004002851 : 0.0270979252273) : ((not na(f_gap) and f_gap <= 7.69651818275) ? 0.00362156831147 : 0.00020483495222)) : ((na(f_to_pdh) or f_to_pdh <= 122.496646881) ? ((not na(f_atr_pct) and f_atr_pct <= 9.59131175478e-05) ? 0.00286068648792 : -0.000395497768677) : ((na(f_gap) or f_gap <= -19.5164670944) ? -0.00127775290529 : -0.0152322524274)))
+    s += ((na(f_ret24) or f_ret24 <= 0.100091848522) ? ((na(f_to_onh) or f_to_onh <= -23.3327627182) ? ((not na(f_from_pdc) and f_from_pdc <= 1.91495066881) ? -0.00205026045203 : 0.0050509595045) : ((not na(f_ret200) and f_ret200 <= -0.694998413324) ? 0.00232518527023 : -0.000247753483213)) : ((not na(f_ret200) and f_ret200 <= -1.17560046911) ? ((na(f_ny_minute) or f_ny_minute <= 1273.00006104) ? -0.00720519736205 : 0.00477289980314) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.856562405825) ? 0.000495479274261 : -0.00121864616602)))
+    s += ((not na(f_gap) and f_gap <= -34.8080615997) ? ((not na(f_from_pdc) and f_from_pdc <= -22.2181577682) ? ((not na(f_or_break_up) and f_or_break_up <= -33.2405986786) ? -0.00992533320645 : 0.0039598553641) : ((not na(f_to_pdl) and f_to_pdl <= 55.3583545685) ? -0.0153040800476 : 0.000336672805352)) : ((na(f_to_pdl) or f_to_pdl <= 42.5248355865) ? ((not na(f_to_onh) and f_to_onh <= -10.1463685036) ? 0.00648842859781 : 0.000325616724085) : ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? 0.000260150543408 : -0.0029472672731)))
+    s += ((not na(f_lvl_or5h) and f_lvl_or5h <= -10.0662884712) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000434541099821) ? ((na(f_ema50_slope) or f_ema50_slope <= 0.320658937097) ? 0.007693245782 : -0.0114401021191) : ((not na(f_lvl_ibl) and f_lvl_ibl <= 6.61333727837) ? -0.0101560186411 : -0.00172104543679)) : ((na(f_to_pdl) or f_to_pdl <= 36.9299488068) ? ((not na(f_or_break_dn) and f_or_break_dn <= -28.7763109207) ? -0.00604442050328 : 0.000868643771472) : ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? 0.000156469254641 : -0.00258567825041)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_di_diff) and f_di_diff <= -1.70761555433) ? ((na(f_atr_rank) or f_atr_rank <= 0.700000017881) ? 0.00160410905516 : -0.000638071806579) : ((na(f_from_pdc) or f_from_pdc <= -2.99950444698) ? 0.00112815735906 : -0.00112954338876)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((na(f_to_onh) or f_to_onh <= 21.7138643265) ? -0.00536262644795 : -0.0198047037477) : ((not na(f_to_pdh) and f_to_pdh <= -18.2953157425) ? -0.0235456704629 : 0.000999472542979)))
+    s += ((na(f_to_onh) or f_to_onh <= 7.22622990608) ? ((not na(f_to_pdl) and f_to_pdl <= 36.9299488068) ? ((not na(f_or_break_dn) and f_or_break_dn <= -28.7763109207) ? -0.00781248743121 : 0.00177772391234) : ((not na(f_ny_minute) and f_ny_minute <= 316.000015259) ? -0.00268432789116 : 0.000504288497026)) : ((na(f_ema50_200) or f_ema50_200 <= -0.589576929808) ? ((na(f_hour_sin) or f_hour_sin <= 0.129409529269) ? -0.000989651962091 : 0.0020694023801) : ((na(f_from_pdc) or f_from_pdc <= -12.8079266548) ? 0.00045460719743 : -0.0043959551321)))
+    s += ((not na(f_to_onl) and f_to_onl <= -25.366900444) ? ((na(f_adx) or f_adx <= 24.271531105) ? ((na(f_ny_dow) or f_ny_dow <= 2.50000011921) ? -0.0029748458921 : -0.0153146072091) : ((not na(f_atr_pct) and f_atr_pct <= 0.000142566343129) ? -0.0154270426536 : 0.00491731824839)) : ((not na(f_or_break_up) and f_or_break_up <= -85.419002533) ? 0.0312721971168 : ((not na(f_ema50_200) and f_ema50_200 <= -3.46566045284) ? 0.00173473828492 : -0.000137449531717)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((na(f_ret96) or f_ret96 <= 0.894847363234) ? ((not na(f_uwick4) and f_uwick4 <= 7.00649232162e-46) ? 0.00180905362563 : -5.26713826107e-06) : ((na(f_gap) or f_gap <= 12.6331877708) ? -0.00233828811492 : 0.00322970576597)) : ((not na(f_to_pdh) and f_to_pdh <= 2.40235722065) ? 0.0219842856498 : ((not na(f_lwick1) and f_lwick1 <= 0.146265096962) ? 9.61911603981e-06 : -0.00956558708138)))
+    s += ((na(f_to_onh) or f_to_onh <= 7.22622990608) ? ((not na(f_to_pdl) and f_to_pdl <= 36.9299488068) ? ((not na(f_or_break_dn) and f_or_break_dn <= -28.7763109207) ? -0.0073957533273 : 0.00169508825646) : ((not na(f_d_ema200) and f_d_ema200 <= -4.05150866508) ? 0.00743947626347 : -0.000718975264463)) : ((na(f_ema50_200) or f_ema50_200 <= -0.589576929808) ? ((na(f_hour_sin) or f_hour_sin <= 0.129409529269) ? -0.000945325986028 : 0.00193993674198) : ((na(f_from_pdc) or f_from_pdc <= -14.087287426) ? 0.000616040544764 : -0.00411896480189)))
+    s
+
+trees7() =>
+    float s = 0.0
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_hour_sin) and f_hour_sin <= -0.603553384542) ? ((not na(f_atr_rank) and f_atr_rank <= 0.0500000026077) ? -0.00156414310128 : 0.0021174027787) : ((na(f_atr_rank) or f_atr_rank <= 0.700000017881) ? 0.000366543662429 : -0.00135324572418)) : ((not na(f_lvl_ibh) and f_lvl_ibh <= -10.99715662) ? ((not na(f_to_pdh) and f_to_pdh <= 40.7048358917) ? -0.0122487420349 : 0.0145245600494) : ((na(f_ret200) or f_ret200 <= -0.0268281782046) ? 0.00300493311965 : -0.00432874945301)))
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((na(f_atr_pct) or f_atr_pct <= 0.000339588979841) ? ((na(f_gap) or f_gap <= -3.29669463634) ? 0.0160606661429 : 0.00259536725595) : -0.0267082343638) : ((na(f_ret48) or f_ret48 <= 0.22754497081) ? ((not na(f_gap) and f_gap <= -14.0795674324) ? -0.00217883629975 : 0.000610589320111) : ((na(f_or_break_up) or f_or_break_up <= 27.5481405258) ? -0.000490598165319 : -0.00530155306395)))
+    s += ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? ((na(f_rv_ratio) or f_rv_ratio <= 1.18609267473) ? ((na(f_or_break_dn) or f_or_break_dn <= 12.3195996284) ? -0.0307209867499 : -0.00401169520544) : 0.0281609136054) : ((not na(f_or_break_up) and f_or_break_up <= -85.419002533) ? ((not na(f_to_onl) and f_to_onl <= -12.2715783119) ? 0.00669764722539 : 0.0393040735526) : ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? 0.00131348776949 : -0.000205028235666)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_hour_cos) and f_hour_cos <= -0.129409514368) ? ((not na(f_rv_ratio) and f_rv_ratio <= 0.844434946775) ? 0.00575478954587 : 0.0007379809526) : ((not na(f_ema50_200) and f_ema50_200 <= -0.165050081909) ? -0.00285796968167 : 0.00148164306283)) : ((na(f_lvl_ibh) or f_lvl_ibh <= 11.4822421074) ? ((na(f_ret200) or f_ret200 <= 0.625030428171) ? 2.80160211874e-05 : -0.00172071507552) : ((not na(f_to_onl) and f_to_onl <= 55.0097789764) ? 0.00566475980103 : -0.0122192918304)))
+    s += ((na(f_to_onh) or f_to_onh <= 7.22622990608) ? ((not na(f_to_pdl) and f_to_pdl <= 36.9299488068) ? ((not na(f_or_break_dn) and f_or_break_dn <= -28.7763109207) ? -0.00695355803742 : 0.0016142342122) : ((not na(f_ny_minute) and f_ny_minute <= 316.000015259) ? -0.00248819902314 : 0.000512833677911)) : ((na(f_ema50_200) or f_ema50_200 <= -0.589576929808) ? ((na(f_hour_sin) or f_hour_sin <= 0.129409529269) ? -0.00092478658205 : 0.00182435322258) : ((na(f_from_pdc) or f_from_pdc <= -12.8079266548) ? 0.000475885585277 : -0.00398982333275)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? ((na(f_rv_ratio) or f_rv_ratio <= 1.18609267473) ? -0.00574484811617 : 0.0266826427566) : ((na(f_to_pdl) or f_to_pdl <= -4.37268424034) ? 0.00212768906895 : -6.64909667642e-05)) : ((not na(f_from_pdc) and f_from_pdc <= -6.53076148033) ? ((not na(f_lvl_ibl) and f_lvl_ibl <= 19.9927492142) ? -0.0123727703235 : 0.00227505351094) : ((not na(f_ny_minute) and f_ny_minute <= 233.000007629) ? 0.02811814869 : 0.00022382262609)))
+    s += ((na(f_cci) or f_cci <= 176.819160461) ? ((na(f_to_onh) or f_to_onh <= -10.1463685036) ? ((not na(f_from_pdc) and f_from_pdc <= -1.33327370882) ? -0.00465523070853 : 0.00249838633253) : ((na(f_ret200) or f_ret200 <= 0.713247150183) ? 0.000311320161159 : -0.00244173671855)) : ((na(f_ny_minute) or f_ny_minute <= 1335.00006104) ? ((na(f_range4) or f_range4 <= 2.21099627018) ? -0.00136043528251 : -0.0165358033388) : ((na(f_lwick1) or f_lwick1 <= 0.244803287089) ? -0.0158547491539 : 0.000797840952289)))
+    s += ((not na(f_lvl_or5h) and f_lvl_or5h <= -18.1676931381) ? ((not na(f_gap) and f_gap <= 24.6330785751) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000198298068426) ? -0.0347948458398 : -0.00416728332157) : 0.0225972742341) : ((na(f_ret24) or f_ret24 <= 0.296804532409) ? ((not na(f_ret200) and f_ret200 <= -0.874561280012) ? 0.00256575440257 : 0.000201589343726) : ((na(f_hour_cos) or f_hour_cos <= 0.129409529269) ? 0.000106244691703 : -0.00166277901853)))
+    s += ((not na(f_uwick4) and f_uwick4 <= 7.00649232162e-46) ? ((not na(f_from_pdc) and f_from_pdc <= 2.70852863789) ? ((na(f_d_ema200) or f_d_ema200 <= 8.13699960709) ? 0.00335646660945 : -0.0131295692893) : ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? 0.00443667393116 : -0.00171985820997)) : ((na(f_to_hi100) or f_to_hi100 <= 17.3331804276) ? ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? 0.000230439976945 : -0.00109012315868) : ((not na(f_ny_minute) and f_ny_minute <= 633.000030518) ? 0.0115520256494 : -0.00791150656717)))
+    s += ((na(f_to_onh) or f_to_onh <= 5.82593750954) ? ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? ((not na(f_to_pdl) and f_to_pdl <= 38.751367569) ? 0.00241324544758 : -0.000738234575327) : ((na(f_to_pdh) or f_to_pdh <= -3.41263687611) ? 0.00147240608233 : -0.00304163020112)) : ((na(f_ema50_200) or f_ema50_200 <= -0.734296768904) ? ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? 0.000909108925625 : -0.00236844184922) : ((na(f_ema50_slope) or f_ema50_slope <= 0.882747679949) ? -0.00162980053862 : -0.0139619944409)))
+    s
+
+trees8() =>
+    float s = 0.0
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_hour_sin) and f_hour_sin <= -0.603553384542) ? ((not na(f_to_onh) and f_to_onh <= 42.9281406403) ? 0.00122285219668 : -0.0144882975127) : ((na(f_atr_rank) or f_atr_rank <= 0.720000058413) ? 0.000361448607213 : -0.00135105505742)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((na(f_to_onh) or f_to_onh <= 21.7138643265) ? -0.00483961707596 : -0.0184179762547) : ((na(f_gap) or f_gap <= 6.35221791267) ? 0.00257217804727 : -0.00552065547794)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_gap) and f_gap <= 7.69651818275) ? ((not na(f_to_pdl) and f_to_pdl <= 52.9175891876) ? 0.00453936366609 : -0.00886324756653) : ((not na(f_to_pdh) and f_to_pdh <= 43.2129917145) ? -0.000805184145832 : 0.00432169915141)) : ((not na(f_atr_pct) and f_atr_pct <= 9.59131175478e-05) ? ((not na(f_to_onh) and f_to_onh <= 79.7571601868) ? 0.00304297413668 : -0.0157572762726) : ((not na(f_ny_dow) and f_ny_dow <= 0.500000029802) ? -0.00403998241208 : -0.000227403311217)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((na(f_ret24) or f_ret24 <= 0.296804532409) ? ((not na(f_ret200) and f_ret200 <= -0.694998413324) ? 0.00192209890373 : 0.000129291593912) : ((not na(f_pos100) and f_pos100 <= 0.145115979016) ? -0.0219641900799 : -0.000575825698094)) : ((not na(f_lwick1) and f_lwick1 <= 0.146265096962) ? ((not na(f_from_pdc) and f_from_pdc <= -11.6224780083) ? -0.00182018226527 : 0.0143481124298) : ((na(f_rv_ratio) or f_rv_ratio <= 0.929466277361) ? -0.0126685817024 : 0.0023244734136)))
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((na(f_atr_pct) or f_atr_pct <= 0.000339588979841) ? ((na(f_gap) or f_gap <= -3.29669463634) ? 0.0152847752356 : 0.0023413554617) : -0.0254259066542) : ((na(f_ret48) or f_ret48 <= 0.22754497081) ? ((na(f_rv_ratio) or f_rv_ratio <= 1.94048887491) ? 0.000431936999822 : -0.00507689144155) : ((na(f_or_break_up) or f_or_break_up <= 27.5481405258) ? -0.000421855791327 : -0.00499212248574)))
+    s += ((na(f_to_onh) or f_to_onh <= 7.22622990608) ? ((not na(f_to_pdl) and f_to_pdl <= 36.9299488068) ? ((not na(f_or_break_dn) and f_or_break_dn <= -26.4953680038) ? -0.00571214508029 : 0.00151961396394) : ((na(f_atr_pct) or f_atr_pct <= 0.000263872221694) ? 0.000577610766762 : -0.00235347142354)) : ((not na(f_hour_cos) and f_hour_cos <= -0.982962876558) ? ((not na(f_to_onl) and f_to_onl <= 4.7049715519) ? -0.0117610114238 : -0.0027160235212) : ((na(f_ret200) or f_ret200 <= -0.113916989416) ? 0.000714964123048 : -0.00226986609368)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_atr_pct) or f_atr_pct <= 0.000488304794999) ? ((not na(f_lvl_twap) and f_lvl_twap <= -1.86760705709) ? 0.00449402461885 : -0.00030509304296) : ((na(f_lvl_or5h) or f_lvl_or5h <= -2.17739164829) ? -0.000230096571714 : 0.00465715079059)) : ((not na(f_from_pdc) and f_from_pdc <= -6.53076148033) ? ((not na(f_lvl_ibl) and f_lvl_ibl <= 19.9927492142) ? -0.0116708248306 : 0.00221290958083) : ((na(f_to_lo100) or f_to_lo100 <= 14.0965638161) ? 0.00164463672256 : -0.0164207820385)))
+    s += ((not na(f_uwick4) and f_uwick4 <= 0.000727328850189) ? ((not na(f_from_pdc) and f_from_pdc <= 2.70852863789) ? ((na(f_d_ema200) or f_d_ema200 <= 8.13699960709) ? 0.00319514933267 : -0.0128772820788) : ((na(f_to_onh) or f_to_onh <= -13.5292057991) ? 0.00410916284114 : -0.00162595008525)) : ((na(f_to_hi100) or f_to_hi100 <= 17.3331804276) ? ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? 0.000197046023173 : -0.000979755289741) : ((not na(f_ny_minute) and f_ny_minute <= 633.000030518) ? 0.0109329186703 : -0.00762177095884)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 3.94196856022) ? ((na(f_atr_pct) or f_atr_pct <= 0.000488304794999) ? ((na(f_atr_pct) or f_atr_pct <= 0.000289112285827) ? 0.000424357613243 : -0.00166165520717) : ((not na(f_to_pdl) and f_to_pdl <= 83.6871299744) ? 0.00154568383849 : -0.0221904256015)) : ((not na(f_gap) and f_gap <= 4.43083548546) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000469053004053) ? 0.00298011798945 : -0.00707274144116) : ((na(f_to_pdh) or f_to_pdh <= 23.7571496964) ? 0.00550695423881 : -0.0123382197622)))
+    s += ((na(f_cci) or f_cci <= 176.819160461) ? ((na(f_to_onh) or f_to_onh <= -10.1463685036) ? ((not na(f_from_pdc) and f_from_pdc <= 3.52115619183) ? -0.00384030868206 : 0.00258597144038) : ((na(f_ret200) or f_ret200 <= 0.713247150183) ? 0.00026498414762 : -0.00218721887167)) : ((not na(f_from_pdc) and f_from_pdc <= -69.5878257751) ? -0.0229625435599 : ((not na(f_ret96) and f_ret96 <= -0.511039227247) ? -0.0087984353014 : -0.00131131320569)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_to_onl) and f_to_onl <= -43.6647968292) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000142566343129) ? -0.0153254205866 : -0.000267454180199) : ((na(f_to_pdl) or f_to_pdl <= -4.37268424034) ? 0.00202373238104 : -7.13030259738e-05)) : ((na(f_hour_sin) or f_hour_sin <= 0.915975600481) ? ((not na(f_from_pdc) and f_from_pdc <= -6.53076148033) ? -0.00602392530392 : 0.000186657563663) : ((na(f_uwick3) or f_uwick3 <= 0.211226306856) ? 0.0309389144797 : 0.00517806561826)))
+    s
+
+trees9() =>
+    float s = 0.0
+    s += ((na(f_to_onh) or f_to_onh <= 5.82593750954) ? ((not na(f_di_diff) and f_di_diff <= -1.13649791479) ? ((na(f_or_break_dn) or f_or_break_dn <= -3.17384541035) ? 0.0019425785681 : -0.00291063909154) : ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? 0.000963124989892 : -0.00153183456366)) : ((not na(f_to_pdh) and f_to_pdh <= -0.938201099634) ? ((na(f_rv_ratio) or f_rv_ratio <= 0.982172638178) ? -0.000894583047488 : -0.0067178602306) : ((na(f_to_pdh) or f_to_pdh <= 6.56951737404) ? 0.00370556797113 : -0.000526963790003)))
+    s += ((na(f_adx) or f_adx <= 53.7381153107) ? ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_hour_cos) and f_hour_cos <= -0.129409514368) ? 0.00241891341821 : -0.000285679403794) : ((na(f_lvl_ibh) or f_lvl_ibh <= 11.4822421074) ? -0.000284246112815 : 0.00356917789954)) : ((na(f_lvl_or5l) or f_lvl_or5l <= 0.11273323372) ? ((not na(f_ret200) and f_ret200 <= -1.35938769579) ? 0.0308293655595 : -0.00265307030628) : ((na(f_uwick3) or f_uwick3 <= 0.293922916055) ? -0.0102003786927 : -0.0342789332982)))
+    s += ((not na(f_uwick4) and f_uwick4 <= 7.00649232162e-46) ? ((not na(f_d_ema50) and f_d_ema50 <= -3.68493568897) ? ((not na(f_ema50_200) and f_ema50_200 <= -6.20187401772) ? 0.0286131254231 : 0.0044222208721) : ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? 0.00160057964332 : -0.00166779728793)) : ((na(f_to_hi100) or f_to_hi100 <= 17.3331804276) ? ((not na(f_gap) and f_gap <= -34.8080615997) ? -0.0035684578259 : -4.8760063458e-05) : ((not na(f_ny_minute) and f_ny_minute <= 633.000030518) ? 0.0103225434457 : -0.00713346471038)))
+    s += ((not na(f_or_break_dn) and f_or_break_dn <= -76.090549469) ? ((na(f_atr_rank) or f_atr_rank <= 0.250000014901) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000117123538075) ? 0.0125084658577 : 0.00140924807522) : ((na(f_gap) or f_gap <= 33.6586437225) ? -0.000950701188409 : -0.0157890016288)) : ((na(f_to_onl) or f_to_onl <= 55.0097789764) ? ((not na(f_to_onh) and f_to_onh <= -13.5292057991) ? 0.00327128659656 : -9.19422825761e-05) : ((na(f_gap) or f_gap <= 20.6806287766) ? -0.0058729207026 : 0.00145894718174)))
+    s += ((not na(f_lvl_ibh) and f_lvl_ibh <= -19.1752157211) ? ((not na(f_to_onh) and f_to_onh <= 16.1391382217) ? ((not na(f_dow) and f_dow <= 1.5000000596) ? -0.0518629180932 : -0.00658600972592) : ((na(f_to_pdh) or f_to_pdh <= 27.8558301926) ? 0.00383760100034 : -0.00642250493746)) : ((not na(f_lvl_twap) and f_lvl_twap <= -7.05320715904) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000714922003681) ? 0.017168389356 : -0.00498708005088) : ((na(f_atr_rank) or f_atr_rank <= 0.830000013113) ? 0.000281648102353 : -0.000973595614959)))
+    s += ((na(f_cci) or f_cci <= 176.819160461) ? ((not na(f_or_break_dn) and f_or_break_dn <= -76.090549469) ? ((na(f_atr_rank) or f_atr_rank <= 0.250000014901) ? 0.00674954605643 : -0.00325296796932) : ((not na(f_atr_rank) and f_atr_rank <= 0.0200000004843) ? -0.00126147197737 : 0.000239376662005)) : ((na(f_ny_minute) or f_ny_minute <= 1335.00006104) ? ((na(f_to_hi100) or f_to_hi100 <= 2.77110826969) ? -6.45272721079e-05 : -0.00441996959241) : ((na(f_lwick1) or f_lwick1 <= 0.244803287089) ? -0.0146861571948 : 0.00112356895314)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 3.94196856022) ? ((na(f_atr_pct) or f_atr_pct <= 0.000488304794999) ? ((na(f_atr_pct) or f_atr_pct <= 0.000289112285827) ? 0.000402540310396 : -0.00159447378188) : ((na(f_hour_sin) or f_hour_sin <= 0.982962936163) ? 0.00105595505721 : 0.0200089480257)) : ((na(f_atr_pct) or f_atr_pct <= 0.000814568629721) ? ((na(f_or_break_dn) or f_or_break_dn <= -15.7425608635) ? -0.0357942680401 : 0.00113837102386) : ((not na(f_from_pdc) and f_from_pdc <= -1.33327370882) ? -0.00920107682452 : 0.00514195149459)))
+    s += ((not na(f_to_onl) and f_to_onl <= -25.366900444) ? ((na(f_adx) or f_adx <= 24.271531105) ? ((na(f_ny_dow) or f_ny_dow <= 2.50000011921) ? -0.00229952416048 : -0.0140642860827) : ((not na(f_atr_pct) and f_atr_pct <= 0.000136190639751) ? -0.0150032710151 : 0.00467339903751)) : ((not na(f_or_break_up) and f_or_break_up <= -85.419002533) ? 0.0285818043321 : ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? 0.00134072160082 : -0.000171519740927)))
+    s += ((na(f_adx) or f_adx <= 53.7381153107) ? ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_to_pdl) and f_to_pdl <= -30.1206922531) ? -0.0074056451327 : 0.00121904042531) : ((not na(f_ny_dow) and f_ny_dow <= 0.500000029802) ? -0.00271383306617 : -4.61701824947e-05)) : ((na(f_lvl_or5l) or f_lvl_or5l <= 0.11273323372) ? ((not na(f_ret200) and f_ret200 <= -1.35938769579) ? 0.0292132765522 : -0.002537357155) : ((na(f_lvl_ibl) or f_lvl_ibl <= 1.24866145849) ? -0.0334276561705 : -0.00969204056395)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_gap) or f_gap <= 27.1245412827) ? 0.00149352940705 : -0.0186095579635) : ((not na(f_to_pdl) and f_to_pdl <= 4.95154118538) ? -0.0025674205797 : 7.50497480496e-05)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((not na(f_hour_sin) and f_hour_sin <= -0.915975540876) ? -0.0133488842531 : -0.00328131583477) : ((na(f_gap) or f_gap <= 6.35221791267) ? 0.0025244324794 : -0.00537052580089)))
+    s
+
+trees10() =>
+    float s = 0.0
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((na(f_atr_pct) or f_atr_pct <= 0.000339588979841) ? ((na(f_gap) or f_gap <= -3.29669463634) ? 0.0143281224022 : 0.00194374557792) : -0.0238038368704) : ((not na(f_to_onh) and f_to_onh <= -63.281255722) ? ((na(f_dow) or f_dow <= 3.50000011921) ? -0.00157310844606 : -0.0187965599091) : ((not na(f_or_break_dn) and f_or_break_dn <= -90.1098136902) ? 0.014080522258 : -6.57752163095e-05)))
+    s += ((na(f_ret24) or f_ret24 <= 0.100091848522) ? ((not na(f_range1) and f_range1 <= 0.723386675119) ? ((not na(f_ret200) and f_ret200 <= -0.402034953237) ? 0.00345679750517 : 0.000779103946373) : ((not na(f_range0) and f_range0 <= 0.692131251097) ? 0.00147221264985 : -0.000561205042115)) : ((not na(f_ret200) and f_ret200 <= -1.17560046911) ? ((not na(f_or_break_dn) and f_or_break_dn <= -11.5416169167) ? 0.00840837265572 : -0.00627062886204) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.856562405825) ? 0.000595549876585 : -0.00107170964829)))
+    s += ((na(f_ret96) or f_ret96 <= 0.894847363234) ? ((not na(f_uwick4) and f_uwick4 <= 7.00649232162e-46) ? ((na(f_from_pdc) or f_from_pdc <= 2.70852863789) ? 0.00300629072424 : -1.78120816349e-05) : ((na(f_lvl_ibh) or f_lvl_ibh <= 12.9374260902) ? -0.000148138713538 : 0.00460160421018)) : ((na(f_gap) or f_gap <= 12.6331877708) ? ((na(f_ret200) or f_ret200 <= 1.25825387239) ? -0.000804228937533 : -0.00512039415677) : ((na(f_lvl_or5h) or f_lvl_or5h <= 6.46156287193) ? 0.00106989305652 : 0.0105521658855)))
+    s += ((na(f_to_onh) or f_to_onh <= 5.82593750954) ? ((not na(f_di_diff) and f_di_diff <= -1.13649791479) ? ((not na(f_or_break_up) and f_or_break_up <= -13.1075034142) ? -0.0146241557137 : 0.00152745785862) : ((not na(f_to_pdl) and f_to_pdl <= 44.3536167145) ? 0.000936052796185 : -0.0014898116217)) : ((not na(f_to_pdh) and f_to_pdh <= -0.938201099634) ? ((na(f_ny_dow) or f_ny_dow <= 2.50000011921) ? -0.00507021322827 : 0.000703659713153) : ((na(f_to_pdh) or f_to_pdh <= 6.56951737404) ? 0.00352561077457 : -0.000485706394009)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 14.2640309334) ? ((na(f_atr_rank) or f_atr_rank <= 0.830000013113) ? ((not na(f_hour_cos) and f_hour_cos <= -0.129409514368) ? 0.000996193713267 : -0.000299946587185) : ((na(f_ny_minute) or f_ny_minute <= 718.000030518) ? -0.00188504104519 : 0.00176237622452)) : ((not na(f_to_pdh) and f_to_pdh <= 27.8558301926) ? ((na(f_pos100) or f_pos100 <= 0.366254463792) ? 0.00776831626461 : -0.00720953941121) : ((na(f_rv_ratio) or f_rv_ratio <= 0.982172638178) ? -0.0111342815219 : 0.00759557924535)))
+    s += ((not na(f_atr_pct) and f_atr_pct <= 0.000263872221694) ? ((not na(f_lvl_twap) and f_lvl_twap <= -8.64931344986) ? -0.027693796441 : ((na(f_from_pdc) or f_from_pdc <= -5.60982918739) ? 0.00179312945125 : -5.53795838871e-05)) : ((not na(f_to_pdl) and f_to_pdl <= 78.7966117859) ? ((not na(f_to_pdh) and f_to_pdh <= 7.60251259804) ? 0.0011728438575 : -0.000869284157435) : ((not na(f_ema50_200) and f_ema50_200 <= -4.06131720543) ? 0.0248820817124 : -0.00787289644088)))
+    s += ((not na(f_gap) and f_gap <= -34.8080615997) ? ((not na(f_from_pdc) and f_from_pdc <= -22.2181577682) ? ((not na(f_to_onl) and f_to_onl <= 7.43940472603) ? -0.00512687527187 : 0.00686582505007) : ((na(f_or_break_up) or f_or_break_up <= 13.1410260201) ? -0.0252185117708 : -0.00464922313831)) : ((not na(f_atr_pct) and f_atr_pct <= 0.000263872221694) ? ((na(f_from_pdc) or f_from_pdc <= -5.60982918739) ? 0.0021178494276 : 1.51523881567e-05) : ((not na(f_to_pdl) and f_to_pdl <= 78.7966117859) ? -0.000108260717847 : -0.00668823667523)))
+    s += ((na(f_lwick1) or f_lwick1 <= 0.745390325785) ? ((na(f_cci) or f_cci <= 176.819160461) ? ((not na(f_to_onl) and f_to_onl <= 8.3154425621) ? -0.000306756472119 : 0.000639686805197) : ((na(f_ny_minute) or f_ny_minute <= 1335.00006104) ? -0.00137284103513 : -0.00958503117276)) : ((na(f_to_lo100) or f_to_lo100 <= 4.86831068993) ? ((na(f_d_ema50) or f_d_ema50 <= 0.620578080416) ? -0.00109737304784 : 0.0169465799315) : ((na(f_cloc4) or f_cloc4 <= 0.966911822557) ? -0.00642572861039 : 0.0049522275234)))
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((na(f_rv_ratio) or f_rv_ratio <= 0.820729225874) ? ((not na(f_gap) and f_gap <= -3.29669463634) ? 0.0226304017438 : 0.00482020544047) : ((not na(f_ny_minute) and f_ny_minute <= 233.000007629) ? 0.0208606129949 : -0.00676987944688)) : ((not na(f_to_onh) and f_to_onh <= -63.281255722) ? ((na(f_dow) or f_dow <= 3.50000011921) ? -0.00134206714895 : -0.0176820616542) : ((not na(f_or_break_dn) and f_or_break_dn <= -90.1098136902) ? 0.0134702273945 : -6.50027750352e-05)))
+    s += ((na(f_ret96) or f_ret96 <= 0.18757673353) ? ((not na(f_rv_ratio) and f_rv_ratio <= 0.470324888825) ? ((not na(f_ema50_200) and f_ema50_200 <= -4.42078280449) ? -0.008590291314 : -0.00115833748019) : ((not na(f_to_onh) and f_to_onh <= -42.3705730438) ? 0.00825987795546 : 0.000452930224467)) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.368130519986) ? ((not na(f_or_break_up) and f_or_break_up <= 5.07963681221) ? -0.00143465315608 : 0.00859225620732) : ((na(f_or_break_up) or f_or_break_up <= 24.1493387222) ? -0.000379974514847 : -0.00442582471613)))
+    s
+
+trees11() =>
+    float s = 0.0
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_gap) and f_gap <= 2.76657497883) ? ((na(f_rv_ratio) or f_rv_ratio <= 0.929466277361) ? -0.000419186796763 : 0.00314013243043) : ((not na(f_to_pdl) and f_to_pdl <= -30.1206922531) ? -0.00726380290797 : -5.71877201953e-05)) : ((na(f_to_lo100) or f_to_lo100 <= 14.0965638161) ? ((not na(f_lvl_twap) and f_lvl_twap <= -1.86760705709) ? -0.00537191980336 : 0.00106843193582) : ((not na(f_to_pdh) and f_to_pdh <= 2.40235722065) ? -0.00439694619149 : -0.0341074985808)))
+    s += ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_gap) and f_gap <= 7.69651818275) ? ((not na(f_to_pdl) and f_to_pdl <= 52.9175891876) ? 0.00426267644708 : -0.00839237975429) : ((na(f_atr_pct) or f_atr_pct <= 0.000289112285827) ? 0.00166722121653 : -0.00243072853761)) : ((not na(f_atr_pct) and f_atr_pct <= 8.7323194748e-05) ? ((not na(f_to_pdl) and f_to_pdl <= -30.1206922531) ? -0.0256890377523 : 0.00285724726985) : ((not na(f_ny_dow) and f_ny_dow <= 0.500000029802) ? -0.00315474154439 : -0.000187136217089)))
+    s += ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_dow) or f_dow <= 3.50000011921) ? ((na(f_atr_pct) or f_atr_pct <= 0.00154877948808) ? 0.00155453304907 : 0.0137999630591) : ((not na(f_hour_cos) and f_hour_cos <= -0.786566048861) ? 0.00635162511481 : -0.00533512769094)) : ((not na(f_to_pdl) and f_to_pdl <= 7.65720105171) ? ((not na(f_or_break_up) and f_or_break_up <= -11.1400351524) ? -0.0103204649403 : -0.000586195621705) : ((na(f_or_break_dn) or f_or_break_dn <= -0.898711413145) ? -0.000235350463468 : 0.00299396435759)))
+    s += ((na(f_to_onh) or f_to_onh <= -10.1463685036) ? ((not na(f_from_pdc) and f_from_pdc <= -1.33327370882) ? ((not na(f_to_pdh) and f_to_pdh <= 16.744679451) ? -0.0165755530914 : -0.00169723179407) : ((na(f_to_pdl) or f_to_pdl <= 42.5248355865) ? 0.00668467547871 : 0.00047003500839)) : ((na(f_ret200) or f_ret200 <= 0.713247150183) ? ((not na(f_to_onl) and f_to_onl <= 8.3154425621) ? -0.000350438404408 : 0.0010596786149) : ((not na(f_or_break_dn) and f_or_break_dn <= -21.1115999222) ? -0.00800571676529 : -0.00127750712698)))
+    s += ((na(f_adx) or f_adx <= 53.7381153107) ? ((na(f_to_onh) or f_to_onh <= -10.1463685036) ? ((not na(f_from_pdc) and f_from_pdc <= 3.52115619183) ? -0.00413463531954 : 0.00230702406116) : ((na(f_from_pdc) or f_from_pdc <= 5.14869809151) ? 0.000519763023429 : -0.00110115470197)) : ((na(f_lvl_or5l) or f_lvl_or5l <= 0.11273323372) ? ((not na(f_ret200) and f_ret200 <= -1.35938769579) ? 0.0278062028714 : -0.00233725554485) : ((na(f_ret12) or f_ret12 <= -0.382699713111) ? -0.0103150986805 : -0.0368550908853)))
+    s += ((na(f_ret96) or f_ret96 <= 0.369541481137) ? ((na(f_lvl_ibh) or f_lvl_ibh <= 16.674077034) ? ((not na(f_to_onh) and f_to_onh <= -30.8462324142) ? 0.00427122774129 : 8.91450567103e-05) : ((na(f_dow) or f_dow <= 2.50000011921) ? 0.0156042961937 : 3.90372381899e-05)) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.368130519986) ? ((not na(f_or_break_up) and f_or_break_up <= 5.07963681221) ? -0.00182648114608 : 0.00830623948179) : ((na(f_or_break_up) or f_or_break_up <= 27.5481405258) ? -0.000446216156463 : -0.00551698602443)))
+    s += ((na(f_cloc3) or f_cloc3 <= 0.012944648508) ? ((na(f_d_ema200) or f_d_ema200 <= 7.08198809624) ? ((not na(f_adx) and f_adx <= 19.457318306) ? -0.000198675306474 : 0.00344629140723) : ((not na(f_to_onl) and f_to_onl <= 27.4084596634) ? -0.0114054663009 : 0.00169330896143)) : ((not na(f_gap) and f_gap <= -14.0795674324) ? ((na(f_atr_pct) or f_atr_pct <= 0.0010750881047) ? -0.00109460939689 : -0.0146718775797) : ((na(f_lvl_ibh) or f_lvl_ibh <= 11.4822421074) ? -8.24693274751e-05 : 0.00405871308833)))
+    s += ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_gap) or f_gap <= 27.1245412827) ? ((na(f_dow) or f_dow <= 3.50000011921) ? 0.00202774316584 : -0.0025252364588) : ((na(f_atr_pct) or f_atr_pct <= 0.000327887028106) ? -0.0248127736484 : 0.0101900692062)) : ((not na(f_to_pdl) and f_to_pdl <= 7.65720105171) ? ((not na(f_or_break_up) and f_or_break_up <= -11.1400351524) ? -0.00979348520581 : -0.000549182258782) : ((na(f_or_break_dn) or f_or_break_dn <= -0.898711413145) ? -0.000233459939731 : 0.00286308024827)))
+    s += ((na(f_lwick1) or f_lwick1 <= 0.745390325785) ? ((not na(f_ret24) and f_ret24 <= -0.00632162275724) ? ((not na(f_range1) and f_range1 <= 0.383434250951) ? 0.00530539833206 : 0.000389923207794) : ((not na(f_ret200) and f_ret200 <= -1.17560046911) ? -0.0048888342296 : -0.000175466943391)) : ((na(f_to_lo100) or f_to_lo100 <= 6.86830639839) ? ((na(f_rsi7) or f_rsi7 <= 61.5263156891) ? -0.00183531937098 : 0.0077827494993) : ((not na(f_lwick4) and f_lwick4 <= 0.0269677294418) ? 0.00171042403058 : -0.0082010303322)))
+    s += ((na(f_to_onh) or f_to_onh <= 6.16671967506) ? ((na(f_gap) or f_gap <= 38.5762882233) ? ((not na(f_to_pdh) and f_to_pdh <= -75.7257957458) ? 0.0073497600282 : 0.000398343295271) : ((na(f_atr_pct) or f_atr_pct <= 0.000272061457508) ? -0.00073223206687 : -0.0135537856163)) : ((na(f_ema50_200) or f_ema50_200 <= -0.734296768904) ? ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? 0.000983487951771 : -0.002333955786) : ((na(f_hour_cos) or f_hour_cos <= 0.982962936163) ? -0.00224808854215 : 0.00691661649662)))
+    s
+
+trees12() =>
+    float s = 0.0
+    s += ((na(f_atr_rank) or f_atr_rank <= 0.700000017881) ? ((not na(f_ret48) and f_ret48 <= -0.0254785967991) ? ((not na(f_gap) and f_gap <= -14.0795674324) ? -0.00204356054657 : 0.00144053571201) : ((not na(f_hour_cos) and f_hour_cos <= -0.129409514368) ? 0.000577893559251 : -0.00110340160591)) : ((not na(f_gap) and f_gap <= 8.40370988846) ? ((na(f_to_lo100) or f_to_lo100 <= 14.9981131554) ? 0.00148178192391 : -0.0214567833627) : ((na(f_to_onh) or f_to_onh <= 4.83869671822) ? -0.0002137298989 : -0.00266649273978)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_to_pdl) or f_to_pdl <= -4.37268424034) ? ((na(f_gap) or f_gap <= 27.1245412827) ? 0.0015714441559 : -0.0176740386881) : ((not na(f_lvl_twap) and f_lvl_twap <= -7.05320715904) ? 0.00715036882685 : -0.000150119419284)) : ((na(f_hour_sin) or f_hour_sin <= 0.915975600481) ? ((na(f_to_lo100) or f_to_lo100 <= 14.0965638161) ? -0.00145082988046 : -0.016791128385) : ((na(f_uwick3) or f_uwick3 <= 0.211226306856) ? 0.0291691921392 : 0.00451995476156)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 3.94196856022) ? ((na(f_atr_pct) or f_atr_pct <= 0.000488304794999) ? ((na(f_atr_pct) or f_atr_pct <= 0.000289112285827) ? 0.000359839219316 : -0.00145781416558) : ((na(f_hour_sin) or f_hour_sin <= 0.982962936163) ? 0.000989681871845 : 0.0190813654396)) : ((not na(f_gap) and f_gap <= 4.43083548546) ? ((not na(f_to_onl) and f_to_onl <= 1.31320148706) ? -0.00318964804303 : -0.0175496877532) : ((na(f_d_ema50) or f_d_ema50 <= 2.33050096035) ? 0.00449402625179 : -0.0189623183113)))
+    s += ((na(f_lvl_or5l) or f_lvl_or5l <= 16.2369012833) ? ((not na(f_lvl_twap) and f_lvl_twap <= -7.05320715904) ? ((not na(f_atr_pct) and f_atr_pct <= 0.000714922003681) ? 0.0107465594838 : -0.00208174657031) : ((na(f_lvl_or5l) or f_lvl_or5l <= 3.94196856022) ? 9.30920556759e-05 : -0.00224192416496)) : ((not na(f_lwick1) and f_lwick1 <= 0.146265096962) ? ((not na(f_from_pdc) and f_from_pdc <= -11.6224780083) ? -0.000993022410219 : 0.0133944930996) : ((na(f_rv_ratio) or f_rv_ratio <= 0.929466277361) ? -0.0113802813524 : 0.00265531906778)))
+    s += ((not na(f_gap) and f_gap <= -34.8080615997) ? ((not na(f_from_pdc) and f_from_pdc <= -24.5624418259) ? ((na(f_to_onh) or f_to_onh <= 10.3203883171) ? 0.0159867092099 : -0.00190258431668) : ((not na(f_or_break_dn) and f_or_break_dn <= -51.4921550751) ? -0.00222705494012 : -0.0153942026976)) : ((not na(f_atr_pct) and f_atr_pct <= 0.000263872221694) ? ((na(f_from_pdc) or f_from_pdc <= -5.60982918739) ? 0.00204224026156 : -2.49576619272e-05) : ((not na(f_to_pdl) and f_to_pdl <= 78.7966117859) ? -9.41019597514e-05 : -0.00621763907731)))
+    s += ((na(f_to_onh) or f_to_onh <= 8.4168381691) ? ((not na(f_or_break_up) and f_or_break_up <= -18.2546224594) ? ((not na(f_ny_dow) and f_ny_dow <= 0.500000029802) ? -0.0435204958478 : -0.00199329715911) : ((not na(f_bbw_rank) and f_bbw_rank <= 0.110000003129) ? 0.00192586916679 : 3.7678369609e-05)) : ((not na(f_hour_cos) and f_hour_cos <= -0.982962876558) ? ((not na(f_rv_ratio) and f_rv_ratio <= 0.760550051928) ? 0.00185754022416 : -0.00784355468279) : ((not na(f_hour_sin) and f_hour_sin <= -0.129409514368) ? -0.00154708216205 : 0.00110300818562)))
+    s += ((not na(f_atr_rank) and f_atr_rank <= 0.0200000004843) ? ((not na(f_from_pdc) and f_from_pdc <= 6.00423169136) ? ((na(f_d_ema200) or f_d_ema200 <= 9.6624417305) ? -0.00255397908704 : -0.0191332638304) : ((not na(f_to_onh)) ? 0.000307437740357 : 0.0125089165766)) : ((not na(f_ema50_200) and f_ema50_200 <= -4.85385584831) ? ((na(f_hour_sin) or f_hour_sin <= 0.379409536719) ? 0.000565934568122 : 0.00800282594279) : ((not na(f_hour_sin) and f_hour_sin <= -0.603553384542) ? 0.000903539402043 : -0.000364184235171)))
+    s += ((na(f_cci) or f_cci <= 176.819160461) ? ((na(f_lwick1) or f_lwick1 <= 0.745390325785) ? ((not na(f_to_onl) and f_to_onl <= 8.3154425621) ? -0.00028213450993 : 0.000588636441848) : ((na(f_to_lo100) or f_to_lo100 <= 4.86831068993) ? -0.000102675706592 : -0.00511683673281)) : ((not na(f_from_pdc) and f_from_pdc <= -69.5878257751) ? -0.0209913978577 : ((not na(f_ret96) and f_ret96 <= -0.511039227247) ? -0.00797357407661 : -0.000976117451502)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.00154877948808) ? ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_gap) and f_gap <= 2.76657497883) ? 0.000895352216997 : -0.000167856060982) : ((not na(f_lvl_or5h) and f_lvl_or5h <= -5.51692938805) ? -0.00897571210324 : -0.000610025893817)) : ((na(f_ret200) or f_ret200 <= -0.0845528803766) ? ((not na(f_to_onl) and f_to_onl <= -8.68289327621) ? -0.0128101598961 : 0.014582970881) : ((na(f_uwick2) or f_uwick2 <= 0.389566078782) ? -0.00821457836235 : 0.0100035588095)))
+    s += ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? ((na(f_to_onl) or f_to_onl <= 8.7897028923) ? ((not na(f_hour_cos) and f_hour_cos <= -0.982962876558) ? -0.00620659573809 : -7.02358284568e-05) : ((na(f_from_pdc) or f_from_pdc <= -2.99950444698) ? 0.00507283467608 : 0.000550519583656)) : ((na(f_to_pdh) or f_to_pdh <= -3.41263687611) ? ((not na(f_gap) and f_gap <= 38.5762882233) ? 0.00253334320842 : -0.00285937508818) : ((na(f_ret200) or f_ret200 <= 1.25825387239) ? -0.00102890212201 : -0.00865961834746)))
+    s
+
+trees13() =>
+    float s = 0.0
+    s += ((not na(f_uwick4) and f_uwick4 <= 0.000727328850189) ? ((not na(f_d_ema50) and f_d_ema50 <= -3.68493568897) ? ((not na(f_ema50_200) and f_ema50_200 <= -6.20187401772) ? 0.0269795010659 : 0.00395003144333) : ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? 0.00139568961279 : -0.00166954913021)) : ((na(f_to_hi100) or f_to_hi100 <= 17.3331804276) ? ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? 0.000222616995042 : -0.000927926133228) : ((na(f_rv_ratio) or f_rv_ratio <= 0.470324888825) ? -0.0100773103803 : 0.00107024656136)))
+    s += ((na(f_adx) or f_adx <= 53.7381153107) ? ((not na(f_dow) and f_dow <= 0.500000029802) ? ((not na(f_hour_cos) and f_hour_cos <= -0.129409514368) ? 0.00221315953308 : -0.000407383253623) : ((na(f_to_pdh) or f_to_pdh <= 122.496646881) ? -8.77602615191e-05 : -0.00445237253253)) : ((na(f_lvl_or5l) or f_lvl_or5l <= 0.11273323372) ? ((not na(f_ret200) and f_ret200 <= -1.35938769579) ? 0.0261303909463 : -0.00215128795312) : ((not na(f_from_pdc) and f_from_pdc <= -3.86360490322) ? -0.00793636382989 : -0.0312754720886)))
+    s += ((na(f_cloc3) or f_cloc3 <= 0.012944648508) ? ((na(f_d_ema200) or f_d_ema200 <= 7.08198809624) ? ((not na(f_adx) and f_adx <= 19.457318306) ? -0.000217134751924 : 0.00324755165169) : ((not na(f_to_onl) and f_to_onl <= 16.4266176224) ? -0.0150005637368 : -0.000217298660912)) : ((na(f_ret200) or f_ret200 <= 2.30446016788) ? ((na(f_to_onl) or f_to_onl <= 15.5419888496) ? 0.000142861485369 : -0.000993167282629) : ((na(f_hour_sin) or f_hour_sin <= 0.603553444147) ? 0.00604570467663 : -0.0194412562)))
+    s += ((na(f_atr_rank) or f_atr_rank <= 0.830000013113) ? ((not na(f_hour_cos) and f_hour_cos <= -0.129409514368) ? ((not na(f_from_pdc) and f_from_pdc <= -0.537829965353) ? 0.00228817529968 : -0.000126664246614) : ((not na(f_lvl_or5h) and f_lvl_or5h <= -0.505474120378) ? -0.00361442852515 : -4.94830278066e-05)) : ((na(f_ny_minute) or f_ny_minute <= 718.000030518) ? ((not na(f_lvl_ibh) and f_lvl_ibh <= -5.97023940086) ? -0.010240094686 : -0.00147015539991) : ((na(f_to_lo100) or f_to_lo100 <= 14.0965638161) ? 0.00200115729915 : -0.0147277472288)))
+    s += ((na(f_to_onh) or f_to_onh <= 7.22622990608) ? ((not na(f_to_pdl) and f_to_pdl <= 36.9299488068) ? ((not na(f_or_break_dn) and f_or_break_dn <= -26.4953680038) ? -0.00522359834155 : 0.00126570764949) : ((not na(f_d_ema200) and f_d_ema200 <= -4.05150866508) ? 0.0068936698039 : -0.00057820699613)) : ((not na(f_hour_cos) and f_hour_cos <= -0.982962876558) ? ((not na(f_to_onl) and f_to_onl <= 4.3456966877) ? -0.0109864195678 : -0.00244745750929) : ((na(f_ret200) or f_ret200 <= -0.113916989416) ? 0.000732133295353 : -0.00197665240808)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((not na(f_gap) and f_gap <= 2.76657497883) ? ((not na(f_atr_rank) and f_atr_rank <= 0.230000011623) ? -0.000939754157611 : 0.00226014478263) : ((not na(f_to_pdl) and f_to_pdl <= -30.1206922531) ? -0.00692876434091 : -4.5734347519e-05)) : ((na(f_hour_sin) or f_hour_sin <= 0.915975600481) ? ((na(f_to_lo100) or f_to_lo100 <= 14.0965638161) ? -0.00133468642514 : -0.0158860574348) : ((na(f_uwick3) or f_uwick3 <= 0.211226306856) ? 0.0274424680132 : 0.00390100362115)))
+    s += ((na(f_atr_rank) or f_atr_rank <= 0.700000017881) ? ((not na(f_ret48) and f_ret48 <= -0.0254785967991) ? ((na(f_cloc0) or f_cloc0 <= 0.166666679084) ? -0.000690861047884 : 0.0015955870067) : ((not na(f_ret200) and f_ret200 <= -1.17560046911) ? -0.00435769224023 : -0.000134371676841)) : ((na(f_lvl_ibh) or f_lvl_ibh <= 1.24403625727) ? ((na(f_or_break_dn) or f_or_break_dn <= 7.97730755806) ? -0.00114127731836 : 0.0033289642437) : ((not na(f_lvl_twap) and f_lvl_twap <= 2.27746427059) ? 0.0193783806119 : 0.00214220357186)))
+    s += ((na(f_to_pdh) or f_to_pdh <= -75.7257957458) ? ((not na(f_lwick3) and f_lwick3 <= 0.137619681656) ? ((not na(f_body2) and f_body2 <= -0.185850523412) ? 0.000857671031389 : 0.0117041543986) : ((na(f_gap) or f_gap <= -3.29669463634) ? 0.0104613119387 : -0.00485140038561)) : ((not na(f_to_onh) and f_to_onh <= -63.281255722) ? ((na(f_dow) or f_dow <= 3.50000011921) ? -0.00146732877406 : -0.0171026760874) : ((not na(f_or_break_dn) and f_or_break_dn <= -90.1098136902) ? 0.0128337316304 : -5.6399420824e-05)))
+    s += ((not na(f_to_onl) and f_to_onl <= -25.366900444) ? ((na(f_ny_minute) or f_ny_minute <= 1315.00006104) ? ((not na(f_hour_cos) and f_hour_cos <= 0.915975600481) ? -0.0146797771239 : -0.00165004303043) : ((not na(f_gap) and f_gap <= -34.8080615997) ? -0.0181214244145 : 0.00571972800407)) : ((not na(f_or_break_up) and f_or_break_up <= -85.419002533) ? 0.0274710451134 : ((not na(f_ema50_200) and f_ema50_200 <= -3.46566045284) ? 0.00144510845634 : -0.000132124441036)))
+    s += ((na(f_to_onh) or f_to_onh <= 8.4168381691) ? ((not na(f_or_break_up) and f_or_break_up <= -18.2546224594) ? ((not na(f_ny_dow) and f_ny_dow <= 0.500000029802) ? -0.0413548895224 : -0.00189708502802) : ((not na(f_bbw_rank) and f_bbw_rank <= 0.110000003129) ? 0.00183676090761 : 3.16164529749e-05)) : ((not na(f_hour_cos) and f_hour_cos <= -0.982962876558) ? ((not na(f_rv_ratio) and f_rv_ratio <= 0.760550051928) ? 0.00195630381979 : -0.00702338585327) : ((not na(f_hour_sin) and f_hour_sin <= -0.129409514368) ? -0.00146318790275 : 0.00100302346091)))
+    s
+
+trees14() =>
+    float s = 0.0
+    s += ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_dow) or f_dow <= 3.50000011921) ? ((na(f_atr_pct) or f_atr_pct <= 0.00154877948808) ? 0.0013894559944 : 0.013017032722) : ((not na(f_hour_cos) and f_hour_cos <= -0.786566048861) ? 0.00614408755196 : -0.0048998639208)) : ((not na(f_to_pdl) and f_to_pdl <= 7.65720105171) ? ((not na(f_or_break_up) and f_or_break_up <= -11.1400351524) ? -0.00931069877437 : -0.000573104651524) : ((na(f_or_break_dn) or f_or_break_dn <= -0.898711413145) ? -0.000210806791434 : 0.00272440723361)))
+    s += ((not na(f_uwick4) and f_uwick4 <= 0.000727328850189) ? ((not na(f_from_pdc) and f_from_pdc <= 2.70852863789) ? ((na(f_d_ema200) or f_d_ema200 <= 8.13699960709) ? 0.00268889994376 : -0.0115489131487) : ((na(f_hour_sin) or f_hour_sin <= 0.786566108465) ? 0.000967913823866 : -0.00390889971631)) : ((na(f_to_hi100) or f_to_hi100 <= 17.3331804276) ? ((na(f_to_hi100) or f_to_hi100 <= 12.3378815651) ? -0.000203417252174 : 0.00213566365827) : ((not na(f_atr_pct) and f_atr_pct <= 0.000225894873438) ? -0.0106817160979 : 0.000239057026431)))
+    s += ((na(f_cci) or f_cci <= 163.745536804) ? ((na(f_lwick1) or f_lwick1 <= 0.745390325785) ? ((not na(f_or_break_dn) and f_or_break_dn <= -76.090549469) ? 0.00283787191294 : 0.000108219584284) : ((na(f_body2) or f_body2 <= 1.49057894945) ? -0.00257941651094 : 0.019911769973)) : ((na(f_to_hi100) or f_to_hi100 <= 2.77110826969) ? ((not na(f_rv_ratio) and f_rv_ratio <= 0.470324888825) ? 0.0111739197259 : -0.000530960269437) : ((not na(f_ret24) and f_ret24 <= 0.126698337495) ? 0.0017543036089 : -0.0060719509007)))
+    s += ((not na(f_atr_rank) and f_atr_rank <= 0.0200000004843) ? ((na(f_to_pdh) or f_to_pdh <= 9.646048069) ? ((na(f_bb_pctb) or f_bb_pctb <= 1.06691962481) ? 0.00161232590052 : -0.0160803938443) : ((na(f_or_break_dn) or f_or_break_dn <= -58.0899715424) ? -0.000212549997351 : -0.00480910589187)) : ((not na(f_ema50_200) and f_ema50_200 <= -4.42078280449) ? ((na(f_hour_sin) or f_hour_sin <= 0.129409529269) ? -7.34181327187e-05 : 0.00543578983524) : ((na(f_gap) or f_gap <= 38.5762882233) ? 5.03973862257e-05 : -0.00334474159214)))
+    s += ((na(f_body4) or f_body4 <= 1.49871855974) ? ((na(f_adx) or f_adx <= 53.7381153107) ? ((not na(f_to_onl) and f_to_onl <= 8.3154425621) ? -0.000308459094087 : 0.000477665524428) : ((na(f_lvl_or5l) or f_lvl_or5l <= 0.11273323372) ? -0.00145243567652 : -0.0144772128489)) : ((na(f_to_pdl) or f_to_pdl <= 95.9977912903) ? ((na(f_to_onl) or f_to_onl <= 0.978467494249) ? 0.00383711978806 : -0.00608281500574) : ((not na(f_range1) and f_range1 <= 0.749740153551) ? -0.00242731522795 : 0.0201075218654)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_to_pdl) or f_to_pdl <= -4.37268424034) ? ((na(f_d_ema200) or f_d_ema200 <= 13.0707707405) ? 0.00132720430976 : -0.0371159297961) : ((not na(f_lvl_twap) and f_lvl_twap <= -7.05320715904) ? 0.00674542495408 : -0.000146785901986)) : ((not na(f_gap) and f_gap <= -3.29669463634) ? ((not na(f_hour_sin) and f_hour_sin <= -0.915975540876) ? -0.0121256506593 : -0.00290069603673) : ((not na(f_to_pdh) and f_to_pdh <= -18.2953157425) ? -0.0213744814197 : 0.00106425785927)))
+    s += ((na(f_atr_pct) or f_atr_pct <= 0.00154877948808) ? ((na(f_atr_pct) or f_atr_pct <= 0.000963091821177) ? ((na(f_lvl_ibh) or f_lvl_ibh <= 12.9374260902) ? 2.02319694845e-05 : 0.00283964397754) : ((not na(f_lvl_twap) and f_lvl_twap <= -1.42665475607) ? -0.00745547720756 : -2.18319365124e-05)) : ((na(f_ret200) or f_ret200 <= -0.0845528803766) ? ((not na(f_to_onl) and f_to_onl <= -8.68289327621) ? -0.0124752109222 : 0.0137905000566) : ((na(f_uwick2) or f_uwick2 <= 0.357973709702) ? -0.00814665026696 : 0.00826589188814)))
+    s += ((na(f_cloc3) or f_cloc3 <= 0.012944648508) ? ((na(f_to_hi100) or f_to_hi100 <= 9.61351633072) ? ((na(f_uwick3) or f_uwick3 <= 0.52876880765) ? -0.000425088114424 : 0.00506878065995) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.293868258595) ? -0.0116522264031 : 0.00577057286641)) : ((not na(f_gap) and f_gap <= -14.0795674324) ? ((na(f_atr_pct) or f_atr_pct <= 0.0010750881047) ? -0.000968528432767 : -0.0135793797154) : ((na(f_lvl_ibh) or f_lvl_ibh <= 11.4822421074) ? -7.36681287244e-05 : 0.0037452096843)))
+    s += ((na(f_ret96) or f_ret96 <= 0.18757673353) ? ((not na(f_rv_ratio) and f_rv_ratio <= 0.470324888825) ? ((na(f_pos100) or f_pos100 <= 0.582948237658) ? -0.00509592146251 : 0.00360193613299) : ((not na(f_to_onh) and f_to_onh <= -42.3705730438) ? 0.00736284328469 : 0.000393858003362)) : ((not na(f_rv_ratio) and f_rv_ratio <= 0.368130519986) ? ((not na(f_ny_dow) and f_ny_dow <= 1.5000000596) ? -0.00131800804079 : 0.00768878330885) : ((na(f_or_break_up) or f_or_break_up <= 24.1493387222) ? -0.000298978414033 : -0.00423106990609)))
+    s += ((na(f_to_pdl) or f_to_pdl <= -1.01256197691) ? ((na(f_gap) or f_gap <= 27.1245412827) ? ((na(f_ny_dow) or f_ny_dow <= 2.50000011921) ? 0.00235902784975 : -0.00105947285491) : ((na(f_atr_pct) or f_atr_pct <= 0.000327887028106) ? -0.0225932167295 : 0.0107066765887)) : ((not na(f_to_pdl) and f_to_pdl <= 7.65720105171) ? ((not na(f_or_break_up) and f_or_break_up <= -11.1400351524) ? -0.00882990111088 : -0.000522651345203) : ((na(f_or_break_dn) or f_or_break_dn <= -0.898711413145) ? -0.0002052454062 : 0.00261385241009)))
+    s
+
+float score = 0.101854997806 + trees0() + trees1() + trees2() + trees3() + trees4() + trees5() + trees6() + trees7() + trees8() + trees9() + trees10() + trees11() + trees12() + trees13() + trees14()
+
+resText(string cv, string ex, bool tr, int which) =>
+    string out = "not tested"
+    if cv == "0.25%" and ex == "Forecast fades (strong hold)" and tr == true
+        out := which == 0 ? "306 trades · 57% won · PF 1.11 · avg $+22/NQ" : which == 1 ? "19 trades · 63% won · PF 2.69 · avg $+332/NQ" : "NY day PF 1.12 · other hours PF 1.03"
+    else if cv == "0.25%" and ex == "Forecast fades (strong hold)" and tr == false
+        out := which == 0 ? "807 trades · 56% won · PF 1.02 · avg $+3/NQ" : which == 1 ? "25 trades · 60% won · PF 2.07 · avg $+255/NQ" : "NY day PF 1.03 · other hours PF 1.00"
+    else if cv == "0.25%" and ex == "Forecast fades (normal hold)" and tr == true
+        out := which == 0 ? "297 trades · 58% won · PF 1.17 · avg $+35/NQ" : which == 1 ? "18 trades · 56% won · PF 2.04 · avg $+240/NQ" : "NY day PF 1.20 · other hours PF 0.94"
+    else if cv == "0.25%" and ex == "Forecast fades (normal hold)" and tr == false
+        out := which == 0 ? "784 trades · 57% won · PF 1.11 · avg $+20/NQ" : which == 1 ? "24 trades · 54% won · PF 1.68 · avg $+192/NQ" : "NY day PF 1.09 · other hours PF 1.12"
+    else if cv == "0.25%" and ex == "Forecast flips" and tr == true
+        out := which == 0 ? "293 trades · 58% won · PF 1.10 · avg $+24/NQ" : which == 1 ? "18 trades · 56% won · PF 1.98 · avg $+227/NQ" : "NY day PF 1.13 · other hours PF 0.84"
+    else if cv == "0.25%" and ex == "Forecast flips" and tr == false
+        out := which == 0 ? "759 trades · 55% won · PF 1.06 · avg $+12/NQ" : which == 1 ? "24 trades · 54% won · PF 1.63 · avg $+177/NQ" : "NY day PF 1.03 · other hours PF 1.09"
+    else if cv == "0.25%" and ex == "After 60 min" and tr == true
+        out := which == 0 ? "290 trades · 57% won · PF 1.06 · avg $+15/NQ" : which == 1 ? "18 trades · 56% won · PF 2.20 · avg $+278/NQ" : "NY day PF 1.09 · other hours PF 0.81"
+    else if cv == "0.25%" and ex == "After 60 min" and tr == false
+        out := which == 0 ? "753 trades · 55% won · PF 1.10 · avg $+20/NQ" : which == 1 ? "24 trades · 54% won · PF 1.76 · avg $+214/NQ" : "NY day PF 1.03 · other hours PF 1.16"
+    else if cv == "0.5%" and ex == "Forecast fades (strong hold)" and tr == true
+        out := which == 0 ? "484 trades · 56% won · PF 1.05 · avg $+11/NQ" : which == 1 ? "31 trades · 55% won · PF 3.28 · avg $+418/NQ" : "NY day PF 1.07 · other hours PF 0.90"
+    else if cv == "0.5%" and ex == "Forecast fades (strong hold)" and tr == false
+        out := which == 0 ? "1291 trades · 56% won · PF 1.01 · avg $+1/NQ" : which == 1 ? "40 trades · 52% won · PF 2.09 · avg $+290/NQ" : "NY day PF 0.97 · other hours PF 1.04"
+    else if cv == "0.5%" and ex == "Forecast fades (normal hold)" and tr == true
+        out := which == 0 ? "468 trades · 56% won · PF 1.04 · avg $+9/NQ" : which == 1 ? "30 trades · 60% won · PF 3.72 · avg $+495/NQ" : "NY day PF 1.06 · other hours PF 0.87"
+    else if cv == "0.5%" and ex == "Forecast fades (normal hold)" and tr == false
+        out := which == 0 ? "1243 trades · 56% won · PF 1.02 · avg $+4/NQ" : which == 1 ? "39 trades · 56% won · PF 2.31 · avg $+355/NQ" : "NY day PF 0.96 · other hours PF 1.09"
+    else if cv == "0.5%" and ex == "Forecast flips" and tr == true
+        out := which == 0 ? "460 trades · 56% won · PF 1.03 · avg $+7/NQ" : which == 1 ? "30 trades · 60% won · PF 4.20 · avg $+582/NQ" : "NY day PF 1.07 · other hours PF 0.75"
+    else if cv == "0.5%" and ex == "Forecast flips" and tr == false
+        out := which == 0 ? "1206 trades · 56% won · PF 1.03 · avg $+7/NQ" : which == 1 ? "39 trades · 56% won · PF 2.55 · avg $+421/NQ" : "NY day PF 0.98 · other hours PF 1.10"
+    else if cv == "0.5%" and ex == "After 60 min" and tr == true
+        out := which == 0 ? "455 trades · 55% won · PF 0.96 · avg $-10/NQ" : which == 1 ? "30 trades · 60% won · PF 4.36 · avg $+612/NQ" : "NY day PF 1.02 · other hours PF 0.64"
+    else if cv == "0.5%" and ex == "After 60 min" and tr == false
+        out := which == 0 ? "1197 trades · 54% won · PF 1.04 · avg $+9/NQ" : which == 1 ? "39 trades · 56% won · PF 2.64 · avg $+444/NQ" : "NY day PF 1.00 · other hours PF 1.10"
+    else if cv == "1%" and ex == "Forecast fades (strong hold)" and tr == true
+        out := which == 0 ? "920 trades · 57% won · PF 1.07 · avg $+14/NQ" : which == 1 ? "45 trades · 60% won · PF 2.49 · avg $+353/NQ" : "NY day PF 1.11 · other hours PF 0.81"
+    else if cv == "1%" and ex == "Forecast fades (strong hold)" and tr == false
+        out := which == 0 ? "2302 trades · 56% won · PF 0.98 · avg $-3/NQ" : which == 1 ? "63 trades · 57% won · PF 1.89 · avg $+248/NQ" : "NY day PF 1.04 · other hours PF 0.92"
+    else if cv == "1%" and ex == "Forecast fades (normal hold)" and tr == true
+        out := which == 0 ? "877 trades · 56% won · PF 1.09 · avg $+18/NQ" : which == 1 ? "43 trades · 56% won · PF 2.62 · avg $+380/NQ" : "NY day PF 1.14 · other hours PF 0.77"
+    else if cv == "1%" and ex == "Forecast fades (normal hold)" and tr == false
+        out := which == 0 ? "2191 trades · 56% won · PF 1.00 · avg $+0/NQ" : which == 1 ? "61 trades · 56% won · PF 2.08 · avg $+299/NQ" : "NY day PF 1.07 · other hours PF 0.93"
+    else if cv == "1%" and ex == "Forecast flips" and tr == true
+        out := which == 0 ? "849 trades · 56% won · PF 1.13 · avg $+31/NQ" : which == 1 ? "43 trades · 56% won · PF 2.82 · avg $+429/NQ" : "NY day PF 1.19 · other hours PF 0.83"
+    else if cv == "1%" and ex == "Forecast flips" and tr == false
+        out := which == 0 ? "2111 trades · 55% won · PF 1.05 · avg $+10/NQ" : which == 1 ? "61 trades · 57% won · PF 2.24 · avg $+335/NQ" : "NY day PF 1.08 · other hours PF 1.01"
+    else if cv == "1%" and ex == "After 60 min" and tr == true
+        out := which == 0 ? "842 trades · 56% won · PF 1.15 · avg $+36/NQ" : which == 1 ? "43 trades · 56% won · PF 2.89 · avg $+445/NQ" : "NY day PF 1.22 · other hours PF 0.74"
+    else if cv == "1%" and ex == "After 60 min" and tr == false
+        out := which == 0 ? "2099 trades · 55% won · PF 1.09 · avg $+19/NQ" : which == 1 ? "61 trades · 56% won · PF 2.23 · avg $+333/NQ" : "NY day PF 1.16 · other hours PF 1.02"
+    else if cv == "2%" and ex == "Forecast fades (strong hold)" and tr == true
+        out := which == 0 ? "1724 trades · 56% won · PF 0.95 · avg $-11/NQ" : which == 1 ? "105 trades · 56% won · PF 1.03 · avg $+12/NQ" : "NY day PF 0.95 · other hours PF 0.91"
+    else if cv == "2%" and ex == "Forecast fades (strong hold)" and tr == false
+        out := which == 0 ? "4145 trades · 56% won · PF 0.94 · avg $-10/NQ" : which == 1 ? "143 trades · 54% won · PF 0.98 · avg $-10/NQ" : "NY day PF 0.93 · other hours PF 0.96"
+    else if cv == "2%" and ex == "Forecast fades (normal hold)" and tr == true
+        out := which == 0 ? "1603 trades · 55% won · PF 0.96 · avg $-10/NQ" : which == 1 ? "101 trades · 53% won · PF 0.86 · avg $-81/NQ" : "NY day PF 0.96 · other hours PF 0.95"
+    else if cv == "2%" and ex == "Forecast fades (normal hold)" and tr == false
+        out := which == 0 ? "3878 trades · 55% won · PF 0.96 · avg $-8/NQ" : which == 1 ? "136 trades · 53% won · PF 0.91 · avg $-49/NQ" : "NY day PF 0.93 · other hours PF 0.99"
+    else if cv == "2%" and ex == "Forecast flips" and tr == true
+        out := which == 0 ? "1518 trades · 55% won · PF 1.03 · avg $+7/NQ" : which == 1 ? "101 trades · 52% won · PF 0.85 · avg $-90/NQ" : "NY day PF 1.04 · other hours PF 0.98"
+    else if cv == "2%" and ex == "Forecast flips" and tr == false
+        out := which == 0 ? "3672 trades · 54% won · PF 1.01 · avg $+2/NQ" : which == 1 ? "135 trades · 53% won · PF 0.91 · avg $-50/NQ" : "NY day PF 0.97 · other hours PF 1.05"
+    else if cv == "2%" and ex == "After 60 min" and tr == true
+        out := which == 0 ? "1499 trades · 54% won · PF 1.04 · avg $+10/NQ" : which == 1 ? "101 trades · 52% won · PF 0.88 · avg $-71/NQ" : "NY day PF 1.05 · other hours PF 0.97"
+    else if cv == "2%" and ex == "After 60 min" and tr == false
+        out := which == 0 ? "3627 trades · 53% won · PF 1.03 · avg $+7/NQ" : which == 1 ? "134 trades · 54% won · PF 0.96 · avg $-22/NQ" : "NY day PF 1.00 · other hours PF 1.07"
+    out
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SIGNALS
+// ═════════════════════════════════════════════════════════════════════════════
+int  dirNow  = score > 0 ? 1 : -1
+bool trendOk = not trendOnly or (dirNow == 1 ? close > e200 : close < e200)
+int  tdKey   = year(time + 21600000, "America/New_York") * 10000 + month(time + 21600000, "America/New_York") * 100 + dayofmonth(time + 21600000, "America/New_York")
+var float dayPnl = 0.0
+if tdKey != tdKey[1]
+    dayPnl := 0.0
+var float dayBest = 0.0
+var float dayBestTrend = 0.0
+if tdKey != tdKey[1] and tfOk and bar_index > 0
+    float needC = 100 / (1 + math.exp(-THR))
+    label.new(bar_index - 1, high[1], "day best " + str.tostring(dayBest, "#.#") + "%" + (trendOnly ? " · with trend " + str.tostring(dayBestTrend, "#.#") + "%" : "") + "\nneeds " + str.tostring(needC, "#.#") + "%",
+              style = label.style_label_down, color = color.new(color.gray, 60), textcolor = dayBestTrend >= needC ? bullCol : color.white, size = size.tiny)
+    dayBest := 0.0
+    dayBestTrend := 0.0
+if not na(score)
+    float cNow = 100 / (1 + math.exp(-math.abs(score)))
+    dayBest := math.max(dayBest, cNow)
+    if trendOk
+        dayBestTrend := math.max(dayBestTrend, cNow)
+bool targetHit = dayTarget > 0 and dayPnl >= dayTarget
+bool limitHit  = dayPnl <= -dayLimit
+bool raw     = tfOk and barstate.isconfirmed and not na(score) and math.abs(score) >= THR and trendOk and (showIS or time >= cutoffT) and not targetHit and not limitHit
+
+var int entryBarS = na
+bool closedS = false
+if strategy.position_size != 0
+    int pdir = strategy.position_size > 0 ? 1 : -1
+    bool fade = useFade and (na(score) or pdir * score < HOLD_LV)
+    if fade or bar_index - entryBarS >= MAXH - 1
+        dayPnl += pdir * (close - strategy.position_avg_price) * 20 - 15
+        strategy.close_all(comment = fade ? "CLOSE" : "60 min")
+        closedS := true
+if raw and strategy.position_size == 0 and not closedS
+    strategy.entry(dirNow == 1 ? "AI BUY" : "AI SELL", dirNow == 1 ? strategy.long : strategy.short)
+    if stopPct > 0
+        strategy.exit(dirNow == 1 ? "SL L" : "SL S", dirNow == 1 ? "AI BUY" : "AI SELL", stop = close * (1 - dirNow * stopPct / 100))
+    entryBarS := bar_index + 1
+int pos = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+
+if time >= cutoffT and time[1] < cutoffT
+    line.new(bar_index, low, bar_index, high, extend = extend.both, color = color.new(color.gray, 40), style = line.style_dashed)
+    label.new(bar_index, high, "Model training cutoff\n← in-sample (optimistic)   live →", style = label.style_label_down, color = color.new(color.gray, 20), textcolor = color.white, size = size.small)
+
+var table tfWarn = table.new(position.middle_center, 1, 1)
+if not tfOk and barstate.islast
+    table.cell(tfWarn, 0, 0, "NQ 1m AI works on the 1-minute chart only", text_color = color.black, bgcolor = exitCol, text_size = size.large)
+
+var int   firstT = time
+var table panel = table.new(position.top_right, 2, 8, bgcolor = color.new(#131722, 10), border_color = color.new(color.gray, 70), border_width = 1)
+if showPanel and barstate.islast
+    float conf = 100 / (1 + math.exp(-math.abs(score)))
+    float need = 100 / (1 + math.exp(-THR))
+    table.cell(panel, 0, 0, "NQ AI 1m", text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 0, tfOk ? "" : "USE 1-MIN CHART", text_color = exitCol, text_size = size.small)
+    table.cell(panel, 0, 1, "Next 60 min", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 1, (score > 0 ? "UP " : "DOWN ") + str.tostring(conf, "#.#") + "% (signal at " + str.tostring(need, "#.#") + "%)", text_color = conf >= need ? (score > 0 ? bullCol : bearCol) : color.gray, text_size = size.small)
+    table.cell(panel, 0, 2, "Position", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 2, pos == 1 ? "LONG" : pos == -1 ? "SHORT" : "FLAT", text_color = pos == 1 ? bullCol : pos == -1 ? bearCol : color.gray, text_size = size.small)
+    table.cell(panel, 0, 3, "Tested 2017–Mar 2026", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 3, resText(strict, exitMode, trendOnly, 0), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 4, "Locked exam Apr–Sep 2026", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 4, resText(strict, exitMode, trendOnly, 1), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 5, "By time of day", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 5, resText(strict, exitMode, trendOnly, 2), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 7, "Today (per NQ)", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 7, (dayPnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(dayPnl), "#,###") + (targetHit ? " · TARGET HIT — DONE FOR TODAY" : limitHit ? " · LIMIT HIT — DONE FOR TODAY" : " · trading"), text_color = targetHit ? bullCol : limitHit ? bearCol : color.white, text_size = size.small)
+    table.cell(panel, 0, 6, "Chart history from", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 6, str.format_time(firstT, "MMM d HH:mm") + " (first ~1 day = warm-up)", text_color = color.white, text_size = size.small)

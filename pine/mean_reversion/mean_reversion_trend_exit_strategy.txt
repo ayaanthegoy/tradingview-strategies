@@ -1,0 +1,101 @@
+//@version=5
+strategy("AI S&P 500 - Mean Reversion Engine", overlay=true, initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=2.50, max_labels_count=500)
+
+// === ADAPTIVE MEAN REVERSION INPUTS ===
+basisLength   = input.int(20, title="Statistical Basis Length")
+stdDevMult    = input.float(2.65, title="Volatility Band Deviation (Sigma)")
+rsiLength     = input.int(8, title="Exhaustion RSI Length")
+oversoldLevel = input.int(20, title="Extreme Panic Threshold")
+overboughtLevel = input.int(70, title="Extreme Greed Threshold")
+
+// === LOSS EXIT: close a losing trade when the trend is against it (NEW) ===
+grpX        = "Loss exit (losing trade + trend against it)"
+useTrendExit = input.bool(true, "Close a losing trade when the trend turns against it", group=grpX)
+trendTf     = input.timeframe("60", "Trend timeframe", group=grpX, tooltip="The trend is read on this higher timeframe (last COMPLETED bar, no repainting). 60 = 1 hour.")
+trendLen    = input.int(50, "Trend EMA length", minval=2, group=grpX, tooltip="Downtrend = price below this EMA and the EMA falling. Uptrend = price above it and the EMA rising.")
+minLossATR  = input.float(0.5, "Only when the trade is losing at least (x ATR)", minval=0, step=0.1, group=grpX, tooltip="Ignores tiny losses / noise. 0 = any loss.")
+graceBars   = input.int(3, "Give the trade at least this many bars first", minval=0, group=grpX, tooltip="Mean reversion enters against the short-term move, so it needs a few bars to turn.")
+maxBars     = input.int(0, "Also close any trade after this many bars (0 = off)", minval=0, group=grpX)
+fixATR      = input.bool(true, "Give every trade its stop loss (ATR on every bar)", group=grpX, tooltip="The original calls ta.atr(14) inside the entry block, so ATR is only updated on signal bars and the first 13 trades of each side get NO stop. ON = ATR(14) of the normal chart, so every trade has its 1.5 ATR stop. Entries are unchanged.")
+showTrend   = input.bool(true, "Show the trend EMA", group=grpX)
+
+// === REVERSION MATHEMATICS ===
+// Standard Deviation Overlays to calculate mathematical boundaries
+basis = ta.sma(close, basisLength)
+dev   = stdDevMult * ta.stdev(close, basisLength)
+upperBand = basis + dev
+lowerBand = basis - dev
+
+// Short-term exhaustion oscillator
+exhaustionRSI = ta.rsi(close, rsiLength)
+atrEvery      = ta.atr(14)
+
+// Higher-timeframe trend of the last completed bar (no repainting)
+float htfEma     = request.security(syminfo.tickerid, trendTf, ta.ema(close, trendLen)[1], lookahead=barmerge.lookahead_on)
+float htfEmaPrev = request.security(syminfo.tickerid, trendTf, ta.ema(close, trendLen)[2], lookahead=barmerge.lookahead_on)
+trendDown = close < htfEma and htfEma < htfEmaPrev
+trendUp   = close > htfEma and htfEma > htfEmaPrev
+
+plot(basis, color=color.gray, title="Fair Value Basis")
+plot(upperBand, color=color.red, title="Extreme Upper Boundary")
+plot(lowerBand, color=color.green, title="Extreme Lower Boundary")
+plot(showTrend ? htfEma : na, color=color.new(color.orange, 20), linewidth=2, style=plot.style_stepline, title="Trend EMA (higher timeframe)")
+
+// === EXECUTION CONTROL ===
+is_prime_hours   = not na(time(timeframe.period, "0945-1545:23456"))
+bar_is_confirmed = barstate.isconfirmed
+
+// Strategy triggers on localized deviations outside of standard variance  (UNCHANGED)
+longEntry  = (close < lowerBand) and (exhaustionRSI < oversoldLevel) and is_prime_hours and bar_is_confirmed
+shortEntry = (close > upperBand) and (exhaustionRSI > overboughtLevel) and is_prime_hours and bar_is_confirmed
+
+// === CHRONOLOGICAL RISK BRACKET ===
+var float mathSL = na
+var float mathTP = na
+
+// Fixed structural exits to capture fast mean reversion back to fair value basis
+if (longEntry and strategy.position_size == 0)
+    // Buy at the bottom of the band, profit target is the middle basis line
+    float atrIn = ta.atr(14)                       // the original (signal-bar-only) ATR
+    mathTP := basis
+    mathSL := close - ((fixATR ? atrEvery : atrIn) * 1.5)
+    strategy.entry("Reversion Long", strategy.long)
+    strategy.exit("Exit Long", "Reversion Long", stop=mathSL, limit=mathTP)
+
+if (shortEntry and strategy.position_size == 0)
+    // Sell at the top of the band, profit target is the middle basis line
+    float atrInS = ta.atr(14)
+    mathTP := basis
+    mathSL := close + ((fixATR ? atrEvery : atrInS) * 1.5)
+    strategy.entry("Reversion Short", strategy.short)
+    strategy.exit("Exit Short", "Reversion Short", stop=mathSL, limit=mathTP)
+
+// === LOSS EXIT (NEW): losing trade + trend against it -> close at the next bar's open ===
+var int barsIn = 0
+barsIn := strategy.position_size != 0 ? barsIn + 1 : 0
+lossPts = strategy.position_size > 0 ? strategy.position_avg_price - close : strategy.position_size < 0 ? close - strategy.position_avg_price : 0.0
+losing  = lossPts > minLossATR * atrEvery
+against = strategy.position_size > 0 ? trendDown : strategy.position_size < 0 ? trendUp : false
+trendExitNow = useTrendExit and strategy.position_size != 0 and losing and against and barsIn >= graceBars
+timeExitNow  = maxBars > 0 and strategy.position_size != 0 and barsIn >= maxBars
+if trendExitNow
+    strategy.close_all(comment="TREND EXIT")
+else if timeExitNow
+    strategy.close_all(comment="TIME EXIT")
+
+if (strategy.position_size == 0)
+    mathSL := na
+    mathTP := na
+
+// Label Plots
+plotshape(longEntry and strategy.position_size == 0, title="Buy Shape", style=shape.labelup, location=location.belowbar, color=color.green, text="BUY", textcolor=color.white, size=size.normal)
+plotshape(shortEntry and strategy.position_size == 0, title="Sell Shape", style=shape.labeldown, location=location.abovebar, color=color.red, text="SELL", textcolor=color.white, size=size.normal)
+
+// === CLOSE LABELS WITH PROFIT / LOSS (after commission) ===
+var int closedCount = 0
+if strategy.closedtrades > closedCount
+    for k = closedCount to strategy.closedtrades - 1
+        float pnl = strategy.closedtrades.profit(k)
+        bool wasLong = strategy.closedtrades.size(k) > 0
+        label.new(bar_index, wasLong ? high : low, "CLOSE\n" + (pnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(pnl), "#,##0"), style=wasLong ? label.style_label_down : label.style_label_up, color=color.yellow, textcolor=color.black, size=size.normal)
+    closedCount := strategy.closedtrades

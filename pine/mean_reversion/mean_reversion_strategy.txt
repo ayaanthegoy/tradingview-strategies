@@ -1,0 +1,67 @@
+//@version=5
+strategy("AI S&P 500 - Mean Reversion Engine", overlay=true, initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=2.50, max_labels_count=500)
+
+// === ADAPTIVE MEAN REVERSION INPUTS ===
+basisLength   = input.int(20, title="Statistical Basis Length")
+stdDevMult    = input.float(2.65, title="Volatility Band Deviation (Sigma)")
+rsiLength     = input.int(8, title="Exhaustion RSI Length")
+oversoldLevel = input.int(20, title="Extreme Panic Threshold")
+overboughtLevel = input.int(70, title="Extreme Greed Threshold")
+
+// === REVERSION MATHEMATICS ===
+// Standard Deviation Overlays to calculate mathematical boundaries
+basis = ta.sma(close, basisLength)
+dev   = stdDevMult * ta.stdev(close, basisLength)
+upperBand = basis + dev
+lowerBand = basis - dev
+
+// Short-term exhaustion oscillator
+exhaustionRSI = ta.rsi(close, rsiLength)
+
+plot(basis, color=color.gray, title="Fair Value Basis")
+plot(upperBand, color=color.red, title="Extreme Upper Boundary")
+plot(lowerBand, color=color.green, title="Extreme Lower Boundary")
+
+// === EXECUTION CONTROL ===
+is_prime_hours   = not na(time(timeframe.period, "0945-1545:23456"))
+bar_is_confirmed = barstate.isconfirmed
+
+// Strategy triggers on localized deviations outside of standard variance
+longEntry  = (close < lowerBand) and (exhaustionRSI < oversoldLevel) and is_prime_hours and bar_is_confirmed
+shortEntry = (close > upperBand) and (exhaustionRSI > overboughtLevel) and is_prime_hours and bar_is_confirmed
+
+// === CHRONOLOGICAL RISK BRACKET ===
+var float mathSL = na
+var float mathTP = na
+
+// Fixed structural exits to capture fast mean reversion back to fair value basis
+if (longEntry and strategy.position_size == 0)
+    // Buy at the bottom of the band, profit target is the middle basis line
+    mathTP := basis
+    mathSL := close - (ta.atr(14) * 1.5)
+    strategy.entry("Reversion Long", strategy.long)
+    strategy.exit("Exit Long", "Reversion Long", stop=mathSL, limit=mathTP)
+
+if (shortEntry and strategy.position_size == 0)
+    // Sell at the top of the band, profit target is the middle basis line
+    mathTP := basis
+    mathSL := close + (ta.atr(14) * 1.5)
+    strategy.entry("Reversion Short", strategy.short)
+    strategy.exit("Exit Short", "Reversion Short", stop=mathSL, limit=mathTP)
+
+if (strategy.position_size == 0)
+    mathSL := na
+    mathTP := na
+
+// Label Plots
+plotshape(longEntry and strategy.position_size == 0, title="Buy Shape", style=shape.labelup, location=location.belowbar, color=color.green, text="BUY", textcolor=color.white, size=size.normal)
+plotshape(shortEntry and strategy.position_size == 0, title="Sell Shape", style=shape.labeldown, location=location.abovebar, color=color.red, text="SELL", textcolor=color.white, size=size.normal)
+
+// === CLOSE LABELS WITH PROFIT / LOSS (after commission) ===
+var int closedCount = 0
+if strategy.closedtrades > closedCount
+    for k = closedCount to strategy.closedtrades - 1
+        float pnl = strategy.closedtrades.profit(k)
+        bool wasLong = strategy.closedtrades.size(k) > 0
+        label.new(bar_index, wasLong ? high : low, "CLOSE\n" + (pnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(pnl), "#,##0"), style=wasLong ? label.style_label_down : label.style_label_up, color=color.yellow, textcolor=color.black, size=size.normal)
+    closedCount := strategy.closedtrades

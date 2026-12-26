@@ -1,0 +1,97 @@
+//@version=5
+strategy("AI S&P 500 - Groundbreaking Strategy Engine", overlay=true, initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=2.50)
+
+// === ADAPTIVE MEAN REVERSION INPUTS ===
+basisLength   = input.int(20, title="Statistical Basis Length")
+stdDevMult    = input.float(2.65, title="Volatility Band Deviation (Sigma)")
+rsiLength     = input.int(8, title="Exhaustion RSI Length")
+oversoldLevel = input.int(20, title="Extreme Panic Threshold")
+overboughtLevel = input.int(70, title="Extreme Greed Threshold")
+maxBarsOpen   = input.int(15, title="Max Allowed Trade Duration (Bars)") 
+commission    = input.float(2.50, title="Commission per contract per side ($)")
+contracts     = input.int(1, title="Contracts", minval=1)
+
+// === REVERSION MATHEMATICS ===
+basis = ta.sma(close, basisLength)
+dev   = stdDevMult * ta.stdev(close, basisLength)
+upperBand = basis + dev
+lowerBand = basis - dev
+
+exhaustionRSI = ta.rsi(close, rsiLength)
+atrValue      = ta.atr(14)
+
+plot(basis, color=color.gray, title="Fair Value Basis")
+plot(upperBand, color=color.red, title="Extreme Upper Boundary")
+plot(lowerBand, color=color.green, title="Extreme Lower Boundary")
+
+// === EXECUTION CONTROL ===
+is_prime_hours   = not na(time(timeframe.period, "0945-1545:23456"))
+bar_is_confirmed = barstate.isconfirmed
+
+longEntry  = (close < lowerBand) and (exhaustionRSI < oversoldLevel) and is_prime_hours and bar_is_confirmed
+shortEntry = (close > upperBand) and (exhaustionRSI > overboughtLevel) and is_prime_hours and bar_is_confirmed
+
+// === CHRONOLOGICAL POSITION TRACKING VARIABLES ===
+var float activeSL = na
+var float activeTP = na
+var int entryBarIdx = na
+var float entryPriceSaved = na
+
+// Tracks the duration of the current active position
+barsElapsed = strategy.position_size != 0 ? (bar_index - entryBarIdx) : 0
+
+// === BRACKET ENTRIES ===
+if (longEntry and strategy.position_size == 0)
+    activeTP := basis
+    activeSL := close - (atrValue * 1.5) 
+    entryBarIdx := bar_index
+    entryPriceSaved := open[1] // Approximates next bar open price fill
+    strategy.entry("Long", strategy.long)
+
+if (shortEntry and strategy.position_size == 0)
+    activeTP := basis
+    activeSL := close + (atrValue * 1.5) 
+    entryBarIdx := bar_index
+    entryPriceSaved := open[1]
+    strategy.entry("Short", strategy.short)
+
+// === DYNAMIC TRAILING BREAK-EVEN MANAGEMENT ===
+if (strategy.position_size > 0)
+    if (close > (strategy.position_avg_price + (activeTP - strategy.position_avg_price) * 0.5))
+        activeSL := strategy.position_avg_price
+        
+if (strategy.position_size < 0)
+    if (close < (strategy.position_avg_price - (strategy.position_avg_price - activeTP) * 0.5))
+        activeSL := strategy.position_avg_price
+
+// === CALCULATE DYNAMIC LABEL STRING ===
+// Replicates your exact point-value calculation to display true currency returns inside the label
+currentRawPnL = strategy.position_size > 0 ? (close - strategy.position_avg_price) : (strategy.position_avg_price - close)
+currentNetUSD = (currentRawPnL * syminfo.pointvalue * contracts) - (2 * commission * contracts)
+pnlSign = currentNetUSD >= 0 ? "+$" : "-$"
+closeLabelString = "CLOSE\n" + pnlSign + str.tostring(math.abs(currentNetUSD), "#,##0")
+
+// === ENGINE RISK DISPATCHER ===
+if (strategy.position_size > 0)
+    if (barsElapsed >= maxBarsOpen)
+        strategy.close("Long", comment=closeLabelString)
+    else
+        strategy.exit("Exit Long", "Long", stop=activeSL, limit=activeTP, comment_loss="CLOSE", comment_profit="CLOSE")
+
+if (strategy.position_size < 0)
+    if (barsElapsed >= maxBarsOpen)
+        strategy.close("Short", comment=closeLabelString)
+    else
+        strategy.exit("Exit Short", "Short", stop=activeSL, limit=activeTP, comment_loss="CLOSE", comment_profit="CLOSE")
+
+// Clean tracker plots
+if (strategy.position_size == 0)
+    activeSL := na
+    activeTP := na
+
+plot(activeSL, color=color.red, style=plot.style_linebr, linewidth=2, title="Active Stop Loss")
+plot(activeTP, color=color.green, style=plot.style_linebr, linewidth=2, title="Active Take Profit")
+
+// Visual shapes printed cleanly on the charting grid
+plotshape(longEntry and strategy.position_size == 0, title="Buy Shape", style=shape.labelup, location=location.belowbar, color=color.green, text="BUY", textcolor=color.white, size=size.small)
+plotshape(shortEntry and strategy.position_size == 0, title="Sell Shape", style=shape.labeldown, location=location.abovebar, color=color.red, text="SELL", textcolor=color.white, size=size.small)

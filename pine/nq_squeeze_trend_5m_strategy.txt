@@ -1,0 +1,86 @@
+// © ayaanthegoy
+//@version=5
+// Squeeze Trend 5m: the optimised version of the "5-Min NQ High-Yield Scaling Engine".
+// Changes vs the original (each one tested on 2019-2025 5-min Nasdaq-100, then checked once on the untouched last year):
+//  1. Real squeeze breakout: the Bollinger / Keltner squeeze was ON within the last 6 bars (the original's "released" is true almost always)
+//  2. Trend agreement: price on the right side of the 200 EMA AND of the 1-hour 50 EMA (last completed hour, no repaint)
+//  3. New York hours only: entries 09:35-15:30 ET
+//  4. One position at a time, no pyramiding (adds made the drawdown too big for a funded account)
+//  5. Crossovers computed on every bar (the original called them inside an if), shorts handled like longs
+// Exits unchanged: stop 1.5 x ATR(14), target 3R. Default 3 MNQ = the "safe" size for a $10k max-loss account.
+strategy("NQ Squeeze Trend 5m [Optimised] Strategy", shorttitle="Squeeze Trend 5m", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=3, pyramiding=0, commission_type=strategy.commission.cash_per_contract, commission_value=0.87, slippage=1, max_labels_count=500)
+
+// --- INPUTS ---
+grpE = "Entry"
+int   bbLength  = input.int(20, "Squeeze lookback (Bollinger / Keltner length)", group=grpE)
+float bbMult    = input.float(2.0, "Bollinger Band multiplier", group=grpE)
+float kcMult    = input.float(1.5, "Keltner Channel multiplier", group=grpE)
+int   sqRecent  = input.int(6, "Squeeze must have been ON within the last N bars", minval=1, group=grpE)
+int   emaLen    = input.int(200, "Trend EMA (chart timeframe)", group=grpE)
+bool  useHtf    = input.bool(true, "Require the higher-timeframe trend to agree", group=grpE)
+string htfTf    = input.timeframe("60", "Higher timeframe", group=grpE)
+int   htfLen    = input.int(50, "Higher-timeframe EMA length", group=grpE)
+bool  useSess   = input.bool(true, "Only enter during the session below (New York time)", group=grpE)
+string sessStr  = input.session("0935-1531", "Entry session (NY time)", group=grpE)
+bool  allowLong = input.bool(true, "Take longs", group=grpE)
+bool  allowShort= input.bool(true, "Take shorts", group=grpE)
+
+grpX = "Exit"
+float stopMult  = input.float(1.5, "Stop loss (x ATR 14)", step=0.1, group=grpX)
+float rrRatio   = input.float(3.0, "Target (x stop distance)", step=0.1, group=grpX)
+
+// --- CORE MATH ---
+float ema200  = ta.ema(close, emaLen)
+float basis   = ta.sma(close, bbLength)
+float dev     = bbMult * ta.stdev(close, bbLength)
+float upperBB = basis + dev
+float lowerBB = basis - dev
+float maKC    = ta.ema(close, bbLength)
+float atrKC   = ta.sma(ta.tr(true), bbLength)
+float upperKC = maKC + atrKC * kcMult
+float lowerKC = maKC - atrKC * kcMult
+float atrVal  = ta.atr(14)
+
+bool isSqueezed      = lowerBB > lowerKC and upperBB < upperKC
+bool squeezeReleased = lowerBB < lowerKC or upperBB > upperKC
+bool sqWasOn         = math.sum(isSqueezed ? 1 : 0, sqRecent)[1] > 0
+bool squeezeFired    = squeezeReleased and sqWasOn
+
+// last COMPLETED higher-timeframe bar's EMA (no repainting)
+float htfEma = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfLen)[1], lookahead=barmerge.lookahead_on)
+
+bool crossUp = ta.crossover(close, upperBB)
+bool crossDn = ta.crossunder(close, lowerBB)
+bool inSess  = not useSess or not na(time(timeframe.period, sessStr, "America/New_York"))
+
+bool longSig  = allowLong  and squeezeFired and crossUp and close > ema200 and (not useHtf or close > htfEma) and inSess
+bool shortSig = allowShort and squeezeFired and crossDn and close < ema200 and (not useHtf or close < htfEma) and inSess
+
+// --- ORDERS (signal on the bar close, fill at the next open; the bracket is attached at once) ---
+var float stopPx = na
+var float tgtPx  = na
+bool goLong  = longSig  and strategy.position_size == 0
+bool goShort = shortSig and strategy.position_size == 0 and not goLong
+
+if goLong
+    stopPx := close - atrVal * stopMult
+    tgtPx  := close + atrVal * stopMult * rrRatio
+    strategy.entry("LONG", strategy.long)
+    strategy.exit("LONG BRACKET", "LONG", stop=stopPx, limit=tgtPx)
+if goShort
+    stopPx := close + atrVal * stopMult
+    tgtPx  := close - atrVal * stopMult * rrRatio
+    strategy.entry("SHORT", strategy.short)
+    strategy.exit("SHORT BRACKET", "SHORT", stop=stopPx, limit=tgtPx)
+
+// --- VISUALS ---
+color c_bull = color.rgb(0, 230, 118)
+color c_bear = color.rgb(255, 23, 68)
+plot(ema200, "200 EMA", color.purple, 2)
+plot(useHtf ? htfEma : na, "Higher-timeframe EMA", color.new(color.orange, 20), 2, plot.style_stepline)
+bgcolor(isSqueezed ? color.new(color.purple, 94) : na, title="Squeeze ON")
+plotshape(goLong, "BUY", shape.labelup, location.belowbar, c_bull, text="BUY", textcolor=color.white, size=size.small)
+plotshape(goShort, "SELL", shape.labeldown, location.abovebar, c_bear, text="SELL", textcolor=color.white, size=size.small)
+bool inTrade = strategy.position_size != 0 or goLong or goShort
+plot(inTrade ? tgtPx : na, "Target", color.new(color.green, 10), 2, plot.style_linebr)
+plot(inTrade ? stopPx : na, "Stop", color.new(color.red, 10), 2, plot.style_linebr)

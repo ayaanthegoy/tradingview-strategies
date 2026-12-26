@@ -1,0 +1,176 @@
+// © ayaanthegoy
+//@version=5
+indicator("5-Min NQ High-Yield Scaling Engine [Optimized] - Indicator", shorttitle="NQ Scaling 5m Ind", overlay=true, max_labels_count=500)
+
+// --- INPUTS ---
+int macroFilterPeriod    = input.int(200, title="Long-Term Trend Filter (200 EMA)")
+int bbLength             = input.int(20, title="Volatility Squeeze Lookback")
+float bbMult             = input.float(2.0, title="Bollinger Band Multiplier")
+float kcMult             = input.float(1.5, title="Keltner Channel Multiplier")
+float stopLossMultiplier = input.float(1.5, step=0.1, title="Stop Loss Multiplier (x ATR)")
+float riskRewardRatio    = input.float(3.0, step=0.1, title="Target Risk-To-Reward Ratio (1:3)")
+int scaleContractSize    = input.int(2, title="Contracts to Add on Re-entries")
+
+// --- STRATEGY PROPERTIES (an indicator has no Properties tab, so these mirror the strategy's) ---
+int initQty    = input.int(6, title="Contracts on the first entry (strategy default qty)", minval=1, group="Position")
+int maxEntries = input.int(5, title="Max entries per trade (strategy pyramiding)", minval=1, group="Position")
+
+// --- MOMENTUM BACKBONE ---
+float macroEma    = ta.ema(close, macroFilterPeriod)
+bool macroBullish = close > macroEma
+bool macroBearish = close < macroEma
+
+// --- GLOBAL CROSSOVER MEMORY ---
+bool emaFastCrossOver  = ta.crossover(close, ta.ema(close, 9))
+bool emaFastCrossUnder = ta.crossunder(close, ta.ema(close, 9))
+
+// --- VOLATILITY COMPRESSION MATH ---
+float basis = ta.sma(close, bbLength)
+float dev   = bbMult * ta.stdev(close, bbLength)
+float upperBB = basis + dev
+float lowerBB = basis - dev
+
+float maKC    = ta.ema(close, bbLength)
+float atrKC   = ta.sma(ta.tr(true), bbLength)
+float upperKC = maKC + atrKC * kcMult
+float lowerKC = maKC - atrKC * kcMult
+
+bool isSqueezed      = (lowerBB > lowerKC) and (upperBB < upperKC)
+bool squeezeReleased = (lowerBB < lowerKC) or (upperBB > upperKC)
+float atrVal = ta.atr(14)
+
+// --- STRATEGY STATE DATA MATRIX ---
+var int systemState = 0
+var float entryPrice = 0.0
+var float calculatedStopLossPrice = 0.0
+var float calculatedTargetPrice   = 0.0
+var int barsInTrade = 0
+
+// --- POSITION EMULATOR (stands in for strategy.position_size) ---
+// The strategy fills market orders at the next bar's open. Its bracket is placed on the
+// fill bar's close, so the stop / target can only be hit from the bar after the fill.
+var int  posDir     = 0
+var int  posQty     = 0
+var int  posEntries = 0
+var int  fillBar    = na
+var int  pendingDir = 0
+var bool pendingAdd = false
+
+if pendingDir != 0
+    posDir     := pendingDir
+    posQty     := initQty
+    posEntries := 1
+    fillBar    := bar_index
+    pendingDir := 0
+if pendingAdd
+    if posDir != 0
+        posQty     := posQty + scaleContractSize
+        posEntries := posEntries + 1
+    pendingAdd := false
+
+bool bracketHit = false
+if posDir == 1 and bar_index > fillBar and (low <= calculatedStopLossPrice or high >= calculatedTargetPrice)
+    bracketHit := true
+else if posDir == -1 and bar_index > fillBar and (high >= calculatedStopLossPrice or low <= calculatedTargetPrice)
+    bracketHit := true
+if bracketHit
+    posDir     := 0
+    posQty     := 0
+    posEntries := 0
+
+float posSize = posDir * posQty
+
+// Track exact historical position states outside logic layers to keep execution memory clean
+var float lastPosSize = 0.0
+bool tradeClosedThisBar = (lastPosSize != 0.0 and posSize == 0.0)
+bool closedWasLong      = (lastPosSize > 0.0 and posSize == 0.0)
+bool closedWasShort     = (lastPosSize < 0.0 and posSize == 0.0)
+
+barsInTrade := posSize != 0.0 ? barsInTrade + 1 : 0
+
+if posSize == 0.0
+    systemState := 0
+
+bool runBuy   = false
+bool runSell  = false
+
+// --- CORE BREAKOUT SIGNAL ROUTING ---
+// Kept exactly as in the strategy: the crossover calls sit inside the if, so they behave the same way.
+if systemState == 0
+    if squeezeReleased and ta.crossover(close, upperBB) and macroBullish
+        runBuy := true
+        systemState := 1
+        entryPrice := close
+        calculatedStopLossPrice := close - (atrVal * stopLossMultiplier)
+        calculatedTargetPrice   := close + ((close - calculatedStopLossPrice) * riskRewardRatio)
+        pendingDir := 1
+
+    else if squeezeReleased and ta.crossunder(close, lowerBB) and macroBearish
+        runSell := true
+        systemState := 1
+        entryPrice := close
+        calculatedStopLossPrice := close + (atrVal * stopLossMultiplier)
+        calculatedTargetPrice   := close - ((calculatedStopLossPrice - close) * riskRewardRatio)
+        pendingDir := -1
+
+// --- AGGRESSIVE PYRAMIDING ADDITIONS ---
+// Same as the strategy: shorts set systemState to 1, so runReSell never fires.
+bool runReBuy  = (systemState == 1) and (barsInTrade > 12) and emaFastCrossOver and macroBullish and posSize > 0
+bool runReSell = (systemState == -1) and (barsInTrade > 12) and emaFastCrossUnder and macroBearish and posSize < 0
+
+bool addTaken = false
+if runReBuy or runReSell
+    if posEntries < maxEntries
+        pendingAdd := true
+        addTaken := true
+    barsInTrade := 0
+
+// --- VISUAL SCHEMATIC RENDERING ---
+color c_bull   = color.rgb(0, 230, 118)
+color c_bear   = color.rgb(255, 23, 68)
+color c_exit   = color.rgb(255, 152, 0)
+
+plot(macroEma, title="Macro Trend Baseline", color=color.purple, linewidth=3)
+bgcolor(isSqueezed ? color.new(color.purple, 94) : na, title="Compression Highlight")
+
+plotshape(runBuy and barstate.isconfirmed, title="Initial Buy Tag", style=shape.labelup, location=location.belowbar, color=c_bull, text="BUY START", textcolor=color.white, size=size.small)
+plotshape(runSell and barstate.isconfirmed, title="Initial Sell Tag", style=shape.labeldown, location=location.abovebar, color=c_bear, text="SELL START", textcolor=color.white, size=size.small)
+
+plot(posSize != 0 ? calculatedTargetPrice : na, title="Active Profit Target", color=color.new(color.green, 10), style=plot.style_linebr, linewidth=2)
+plot(posSize != 0 ? calculatedStopLossPrice : na, title="Active Stop Loss Risk", color=color.new(color.red, 10), style=plot.style_linebr, linewidth=2)
+
+// The strategy marks adds with its order arrows; the indicator draws its own tag
+if addTaken and barstate.isconfirmed
+    string txtAdd = "ADD +" + str.tostring(scaleContractSize) + "\n" + str.tostring(posQty + scaleContractSize) + " contracts"
+    if runReBuy
+        label.new(x=bar_index, y=low, text=txtAdd, color=color.new(c_bull, 30), textcolor=color.black, style=label.style_label_up, size=size.small)
+    else
+        label.new(x=bar_index, y=high, text=txtAdd, color=color.new(c_bear, 30), textcolor=color.black, style=label.style_label_down, size=size.small)
+
+// Dynamic Close Label Render Engine mapping historical closed executions
+if tradeClosedThisBar and entryPrice != 0.0 and barstate.isconfirmed
+    if closedWasLong
+        float pPctLong = ((close - entryPrice) / entryPrice) * 100
+        string txtLong = "CLOSE\n" + (pPctLong >= 0 ? "+" : "") + str.tostring(pPctLong, "#.##") + "%"
+        label.new(x=bar_index, y=high, text=txtLong, color=c_exit, textcolor=color.black, style=label.style_label_down, size=size.normal)
+    if closedWasShort
+        float pPctShort = ((entryPrice - close) / entryPrice) * 100
+        string txtShort = "CLOSE\n" + (pPctShort >= 0 ? "+" : "") + str.tostring(pPctShort, "#.##") + "%"
+        label.new(x=bar_index, y=low, text=txtShort, color=c_exit, textcolor=color.black, style=label.style_label_up, size=size.normal)
+
+// --- ALERTS (on bar close, the same bar the strategy sends its order) ---
+alertcondition(runBuy, "BUY START", "BUY START {{ticker}} @ {{close}}")
+alertcondition(runSell, "SELL START", "SELL START {{ticker}} @ {{close}}")
+alertcondition(addTaken, "ADD", "ADD contracts {{ticker}} @ {{close}}")
+alertcondition(tradeClosedThisBar, "CLOSE", "Stop or target hit {{ticker}}")
+
+// One alert with the stop and target in the message: create it with "Any alert() function call"
+if runBuy or runSell
+    alert((runBuy ? "BUY START " : "SELL START ") + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " | " + str.tostring(initQty) + " contracts | stop " + str.tostring(calculatedStopLossPrice, format.mintick) + " | target " + str.tostring(calculatedTargetPrice, format.mintick), alert.freq_once_per_bar_close)
+if addTaken
+    alert("ADD +" + str.tostring(scaleContractSize) + " " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " | same stop " + str.tostring(calculatedStopLossPrice, format.mintick) + " | target " + str.tostring(calculatedTargetPrice, format.mintick), alert.freq_once_per_bar_close)
+if tradeClosedThisBar
+    alert("CLOSED " + syminfo.ticker + " (stop or target hit this bar)", alert.freq_once_per_bar_close)
+
+// Update history logging state at the absolute bottom of the execution canvas
+lastPosSize := posSize

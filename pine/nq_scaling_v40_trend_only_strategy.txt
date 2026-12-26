@@ -1,0 +1,251 @@
+// © ayaanthegoy
+//@version=5
+// v40 - Trend Only. v39 (sizing fix, protected entries, fast breakeven, daily shield) + stricter entries:
+//  a long needs a BULLISH trend, a short a BEARISH trend, checked on several levels:
+//   1. 200 EMA side + ADX floor + DI direction (from v38; ADX floor default lowered 25 -> 20 so it still trades)
+//   2. 1-hour trend agrees (price vs the 1-hour 50 EMA of the last completed hour, no repaint)
+//   3. Fresh breakout: the squeeze was ON within the last 6 bars, so it buys the START of a move, not the middle
+//   4. Trades all sessions (New York-hours-only filter is available but OFF)
+//  Optional (off by default, each makes it stricter): EMA 9/21/50 stacked, ADX rising, no choppy market,
+//  trend efficiency. Turn them on one at a time if you want fewer, cleaner trades.
+// NOT BACKTESTED. Stricter entries mean fewer trades; no setting can promise zero losing trades.
+strategy("5-Min NQ High-Yield Scaling Engine [v40 - Trend Only]", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1, pyramiding=0, commission_type=strategy.commission.cash_per_contract, commission_value=0.87, slippage=1, max_labels_count=500)
+
+// --- INPUTS (v38 PRESETS UNTOUCHED) ---
+int macroFilterPeriod    = input.int(200, title="Long-Term Trend Filter (200 EMA)")
+int bbLength             = input.int(20, title="Volatility Squeeze Lookback")
+float bbMult             = input.float(2.0, title="Bollinger Band Multiplier")
+float kcMult             = input.float(1.5, title="Keltner Channel Multiplier")
+float stopLossMultiplier = input.float(1.5, step=0.1, title="Stop Loss Multiplier (x ATR)")
+float riskRewardRatio    = input.float(3.0, step=0.1, title="Target Risk-To-Reward Ratio (1:3)")
+float trailStopMult      = input.float(1.0, step=0.1, title="Trailing Profit Guard (x ATR)")
+int adxLength            = input.int(14, title="Trend Strength Lookback (ADX)")
+int adxThreshold         = input.int(20, title="Min Trend Strength to Enter (ADX Floor)")
+
+// --- SIZING (FIXED) ---
+grpZ = "Position size"
+float maxDollarRiskPerTrade = input.float(300.0, title="Max loss per trade at the stop ($)", step=50, group=grpZ)
+int   maxContracts          = input.int(5, title="Never trade more than this many contracts", minval=1, group=grpZ)
+
+// --- LOSS SHIELD ---
+grpL = "Loss shield"
+bool  useBE        = input.bool(true, title="Move stop to breakeven + costs after +x R", group=grpL)
+float beTriggerR   = input.float(0.5, title="Breakeven trigger (R)", step=0.1, minval=0.1, group=grpL)
+int   beBufferTicks= input.int(4, title="Breakeven buffer (ticks above entry, covers costs)", minval=0, group=grpL)
+int   maxLossTrades= input.int(2, title="Stop for the day after this many losing trades", minval=1, group=grpL)
+float dailyLossCap = input.float(1500.0, title="Stop for the day after losing this much ($)", step=100, group=grpL)
+bool  useLockDay   = input.bool(false, title="Stop for the day after making this much ($)", group=grpL)
+float lockDayAmt   = input.float(1000.0, title="  Daily profit to lock ($)", step=100, group=grpL)
+float accountFloor = input.float(0.0, title="Stop ALL new trades if equity falls below ($, 0 = off)", step=1000, group=grpL)
+
+// --- MOMENTUM BACKBONE ---
+float macroEma    = ta.ema(close, macroFilterPeriod)
+bool macroBullish = close > macroEma
+bool macroBearish = close < macroEma
+
+// --- TREND VELOCITY ENGINE (REGIME SCANNER) ---
+[diPlus, diMinus, adxValue] = ta.dmi(adxLength, adxLength)
+bool marketIsTrending = adxValue >= adxThreshold
+bool marketIsSideways = adxValue < adxThreshold
+
+// --- VOLATILITY COMPRESSION MATH ---
+float basis = ta.sma(close, bbLength)
+float dev   = bbMult * ta.stdev(close, bbLength)
+float upperBB = basis + dev
+float lowerBB = basis - dev
+
+float maKC    = ta.ema(close, bbLength)
+float atrKC   = ta.sma(ta.tr(true), bbLength)
+float upperKC = maKC + atrKC * kcMult
+float lowerKC = maKC - atrKC * kcMult
+
+bool isSqueezed      = (lowerBB > lowerKC) and (upperBB < upperKC)
+bool squeezeReleased = (lowerBB < lowerKC) or (upperBB > upperKC)
+float atrVal = ta.atr(14)
+
+// --- TREND-ONLY FILTERS (v40) ---
+grpF = "Trend filters (v40)"
+bool   useFresh   = input.bool(true,  "Fresh breakout: squeeze was ON within the last N bars", group=grpF)
+int    sqRecent   = input.int(6,      "  N bars", minval=1, group=grpF)
+bool   useHtf     = input.bool(true,  "Higher-timeframe trend must agree", group=grpF)
+string htfTf      = input.timeframe("60", "  Higher timeframe", group=grpF)
+int    htfLen     = input.int(50,     "  Higher-timeframe EMA length", group=grpF)
+bool   useSess    = input.bool(false, "Only enter during New York hours", group=grpF)
+string sessStr    = input.session("0935-1531", "  Entry hours (NY time)", group=grpF)
+bool   useStack   = input.bool(false, "Stricter: EMA 9 / 21 / 50 stacked in the trade direction", group=grpF)
+bool   useAdxRise = input.bool(false, "Stricter: ADX must be rising", group=grpF)
+bool   useChop    = input.bool(false, "Stricter: skip choppy markets (Choppiness Index)", group=grpF)
+float  chopMax    = input.float(55.0, "  Choppy when above", step=0.5, group=grpF)
+bool   useEff     = input.bool(false, "Stricter: trend efficiency at least", group=grpF)
+float  effMin     = input.float(0.30, "  Efficiency (0-1, 20 bars)", step=0.05, group=grpF)
+
+bool  sqWasOn  = math.sum(isSqueezed ? 1 : 0, sqRecent)[1] > 0
+float htfEma   = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfLen)[1], lookahead=barmerge.lookahead_on)
+float ema9     = ta.ema(close, 9)
+float ema21    = ta.ema(close, 21)
+float ema50    = ta.ema(close, 50)
+float chopIdx  = 100 * math.log10(math.sum(ta.atr(1), 14) / math.max(ta.highest(high, 14) - ta.lowest(low, 14), syminfo.mintick)) / math.log10(14)
+float effRatio = math.abs(close - close[20]) / math.max(math.sum(math.abs(close - close[1]), 20), syminfo.mintick)
+bool  inSess   = not useSess or not na(time(timeframe.period, sessStr, "America/New_York"))
+bool  freshOk  = not useFresh or sqWasOn
+bool  commonOk = (not useAdxRise or adxValue > adxValue[3]) and (not useChop or chopIdx < chopMax) and (not useEff or effRatio >= effMin)
+bool  bullTrend = macroBullish and marketIsTrending and diPlus > diMinus and (not useHtf or close > htfEma) and (not useStack or (ema9 > ema21 and ema21 > ema50)) and commonOk
+bool  bearTrend = macroBearish and marketIsTrending and diMinus > diPlus and (not useHtf or close < htfEma) and (not useStack or (ema9 < ema21 and ema21 < ema50)) and commonOk
+
+// --- TRADE RESULT TRACKING (whole trade = TP1 + TP2 legs) ---
+var float lastPosSize   = 0.0
+var int   closedSeen    = 0
+var float lastTradePnl  = na
+bool tradeClosedThisBar = lastPosSize != 0.0 and strategy.position_size == 0.0
+bool closedWasLong      = lastPosSize > 0.0 and strategy.position_size == 0.0
+float tradePnl = 0.0
+if tradeClosedThisBar
+    for k = closedSeen to strategy.closedtrades - 1
+        tradePnl += strategy.closedtrades.profit(k)
+    lastTradePnl := tradePnl
+if strategy.position_size == 0.0
+    closedSeen := strategy.closedtrades
+
+// --- DAILY SHIELD ---
+var float dailyStartEquity = na
+var int   dayLosses = 0
+if ta.change(time("D")) != 0 or na(dailyStartEquity)
+    dailyStartEquity := strategy.equity
+    dayLosses := 0
+if tradeClosedThisBar and tradePnl < 0
+    dayLosses += 1
+float dayPnl = strategy.equity - dailyStartEquity
+bool lossLimitHit  = dayLosses >= maxLossTrades or -dayPnl >= dailyLossCap
+bool profitLocked  = useLockDay and dayPnl >= lockDayAmt
+bool belowFloor    = accountFloor > 0 and strategy.equity <= accountFloor
+bool circuitBreakerTripped = lossLimitHit or profitLocked or belowFloor
+
+// --- STRATEGY STATE DATA MATRIX ---
+var int systemState = 0
+var float entryPrice = 0.0
+var float calculatedStopLossPrice = 0.0
+var float calculatedTargetPrice   = 0.0
+var float partialTargetPrice = 0.0
+var float runningPeakPrice = 0.0
+var float riskPts = 0.0
+var float entryQty = 0.0
+var bool  tp1Done = false
+
+if strategy.position_size == 0.0
+    systemState := 0
+    runningPeakPrice := 0.0
+
+bool runBuy   = false
+bool runSell  = false
+float beBuf = beBufferTicks * syminfo.mintick
+
+// --- CORE BREAKOUT SIGNAL ROUTING (same as v38; blocked while the shield is on) ---
+if systemState == 0 and not circuitBreakerTripped
+    float riskDistancePoints = atrVal * stopLossMultiplier
+
+    // POSITION SIZE from the chart's real point value
+    float calculatedContracts = maxDollarRiskPerTrade / (riskDistancePoints * syminfo.pointvalue)
+    float dynamicContractQty  = math.min(maxContracts, math.max(1.0, math.floor(calculatedContracts)))
+
+    if marketIsTrending
+        if squeezeReleased and ta.crossover(close, upperBB) and macroBullish and diPlus > diMinus and bullTrend and freshOk and inSess
+            runBuy := true
+            systemState := 1
+            entryPrice := close
+            runningPeakPrice := close
+            riskPts := riskDistancePoints
+            entryQty := dynamicContractQty
+            tp1Done := false
+            calculatedStopLossPrice := close - riskDistancePoints
+            calculatedTargetPrice   := close + (riskDistancePoints * riskRewardRatio)
+            partialTargetPrice := close + riskDistancePoints
+            strategy.entry("LONG", strategy.long, qty=dynamicContractQty)
+            strategy.exit("TP1 LONG", "LONG", qty_percent=75, limit=partialTargetPrice, stop=calculatedStopLossPrice)
+            strategy.exit("TP2 LONG", "LONG", limit=calculatedTargetPrice, stop=calculatedStopLossPrice)
+
+        else if squeezeReleased and ta.crossunder(close, lowerBB) and macroBearish and diMinus > diPlus and bearTrend and freshOk and inSess
+            runSell := true
+            systemState := 1
+            entryPrice := close
+            runningPeakPrice := close
+            riskPts := riskDistancePoints
+            entryQty := dynamicContractQty
+            tp1Done := false
+            calculatedStopLossPrice := close + riskDistancePoints
+            calculatedTargetPrice   := close - (riskDistancePoints * riskRewardRatio)
+            partialTargetPrice := close - riskDistancePoints
+            strategy.entry("SHORT", strategy.short, qty=dynamicContractQty)
+            strategy.exit("TP1 SHORT", "SHORT", qty_percent=75, limit=partialTargetPrice, stop=calculatedStopLossPrice)
+            strategy.exit("TP2 SHORT", "SHORT", limit=calculatedTargetPrice, stop=calculatedStopLossPrice)
+
+// --- TWIN-BRACKET SCALE OUT + BREAKEVEN + TRAIL ---
+float shownStop = na
+if strategy.position_size > 0.0
+    runningPeakPrice := math.max(high, runningPeakPrice)
+    if math.abs(strategy.position_size) < entryQty
+        tp1Done := true
+    float beLevel = strategy.position_avg_price + beBuf
+    bool beOn = useBE and runningPeakPrice >= entryPrice + beTriggerR * riskPts
+    float baseStop = beOn ? math.max(calculatedStopLossPrice, beLevel) : calculatedStopLossPrice
+    if not tp1Done
+        strategy.exit("TP1 LONG", "LONG", qty_percent=75, limit=partialTargetPrice, stop=baseStop)
+    float activeLongStop = baseStop
+    if runningPeakPrice >= partialTargetPrice
+        float peakTrailFloor = runningPeakPrice - (atrVal * trailStopMult)
+        activeLongStop := math.max(baseStop, math.max(beLevel, peakTrailFloor))
+    strategy.exit("TP2 LONG", "LONG", limit=calculatedTargetPrice, stop=activeLongStop)
+    shownStop := activeLongStop
+
+if strategy.position_size < 0.0
+    runningPeakPrice := math.min(low, runningPeakPrice)
+    if math.abs(strategy.position_size) < entryQty
+        tp1Done := true
+    float beLevelS = strategy.position_avg_price - beBuf
+    bool beOnS = useBE and runningPeakPrice <= entryPrice - beTriggerR * riskPts
+    float baseStopS = beOnS ? math.min(calculatedStopLossPrice, beLevelS) : calculatedStopLossPrice
+    if not tp1Done
+        strategy.exit("TP1 SHORT", "SHORT", qty_percent=75, limit=partialTargetPrice, stop=baseStopS)
+    float activeShortStop = baseStopS
+    if runningPeakPrice <= partialTargetPrice
+        float peakTrailCeiling = runningPeakPrice + (atrVal * trailStopMult)
+        activeShortStop := math.min(baseStopS, math.min(beLevelS, peakTrailCeiling))
+    strategy.exit("TP2 SHORT", "SHORT", limit=calculatedTargetPrice, stop=activeShortStop)
+    shownStop := activeShortStop
+
+// --- VISUAL SCHEMATIC RENDERING ---
+color c_bull   = color.rgb(0, 230, 118)
+color c_bear   = color.rgb(255, 23, 68)
+color c_exit   = color.rgb(255, 152, 0)
+
+plot(macroEma, title="Macro Trend Baseline", color=color.purple, linewidth=3)
+bgcolor(circuitBreakerTripped ? color.new(color.red, 90) : bullTrend ? color.new(c_bull, 93) : bearTrend ? color.new(c_bear, 93) : (isSqueezed ? color.new(color.purple, 94) : color.new(color.gray, 90)), title="Trend Tint (green bull / red bear / grey no trend)")
+plot(useHtf ? htfEma : na, title="Higher-timeframe EMA", color=color.new(color.orange, 20), linewidth=2, style=plot.style_stepline)
+
+plotshape(runBuy, title="Initial Buy Tag", style=shape.labelup, location=location.belowbar, color=c_bull, text="BUY START", textcolor=color.white, size=size.small)
+plotshape(runSell, title="Initial Sell Tag", style=shape.labeldown, location=location.abovebar, color=c_bear, text="SELL START", textcolor=color.white, size=size.small)
+
+plot(strategy.position_size != 0.0 ? calculatedTargetPrice : na, title="Active Profit Target", color=color.new(color.green, 10), style=plot.style_linebr, linewidth=2)
+plot(strategy.position_size != 0.0 ? shownStop : na, title="Active Stop (yellow = breakeven or better)", color=(strategy.position_size > 0 and shownStop >= strategy.position_avg_price) or (strategy.position_size < 0 and shownStop <= strategy.position_avg_price) ? color.yellow : color.red, style=plot.style_linebr, linewidth=2)
+
+// --- CLOSE LABELS (real $ result of the whole trade) ---
+if tradeClosedThisBar
+    string txt = "CLOSE\n" + (tradePnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(tradePnl), "#,##0")
+    color lc = tradePnl > 0 ? color.new(c_bull, 20) : tradePnl == 0 ? color.gray : c_exit
+    if closedWasLong
+        label.new(x=bar_index, y=high, text=txt, color=lc, textcolor=color.black, style=label.style_label_down, size=size.normal)
+    else
+        label.new(x=bar_index, y=low, text=txt, color=lc, textcolor=color.black, style=label.style_label_up, size=size.normal)
+
+// --- SHIELD STATUS PANEL ---
+var table shield = table.new(position.top_right, 2, 4, bgcolor=color.new(color.black, 25), border_width=1)
+if barstate.islast
+    table.cell(shield, 0, 0, "Today P/L", text_color=color.white, text_size=size.small)
+    table.cell(shield, 1, 0, (dayPnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(dayPnl), "#,##0"), text_color=dayPnl >= 0 ? c_bull : c_bear, text_size=size.small)
+    table.cell(shield, 0, 1, "Losing trades today", text_color=color.white, text_size=size.small)
+    table.cell(shield, 1, 1, str.tostring(dayLosses) + " / " + str.tostring(maxLossTrades), text_color=color.white, text_size=size.small)
+    table.cell(shield, 0, 2, "Shield", text_color=color.white, text_size=size.small)
+    table.cell(shield, 1, 2, belowFloor ? "STOPPED (account floor)" : lossLimitHit ? "ON - done for today (loss limit)" : profitLocked ? "ON - day locked in profit" : "off - trading", text_color=color.white, bgcolor=color.new(circuitBreakerTripped ? color.red : color.green, 60), text_size=size.small)
+    table.cell(shield, 0, 3, "Trend", text_color=color.white, text_size=size.small)
+    table.cell(shield, 1, 3, bullTrend ? "BULLISH - longs allowed" : bearTrend ? "BEARISH - shorts allowed" : "NO TREND - no trades", text_color=color.white, bgcolor=color.new(bullTrend ? c_bull : bearTrend ? c_bear : color.gray, 50), text_size=size.small)
+
+lastPosSize := strategy.position_size

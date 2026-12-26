@@ -1,0 +1,148 @@
+// © ayaanthegoy
+//@version=5
+// Squeeze Trend 5m: indicator twin of "NQ Squeeze Trend 5m [Optimised] Strategy". Same signals, same stop / target.
+// The indicator tracks the position itself: entry fills at the next bar's open, the bracket is live from that bar,
+// and a new signal is only taken when flat (exactly like the strategy).
+indicator("NQ Squeeze Trend 5m [Optimised] Indicator", shorttitle="Squeeze Trend 5m Ind", overlay=true, max_labels_count=500)
+
+// --- INPUTS ---
+grpE = "Entry"
+int   bbLength  = input.int(20, "Squeeze lookback (Bollinger / Keltner length)", group=grpE)
+float bbMult    = input.float(2.0, "Bollinger Band multiplier", group=grpE)
+float kcMult    = input.float(1.5, "Keltner Channel multiplier", group=grpE)
+int   sqRecent  = input.int(6, "Squeeze must have been ON within the last N bars", minval=1, group=grpE)
+int   emaLen    = input.int(200, "Trend EMA (chart timeframe)", group=grpE)
+bool  useHtf    = input.bool(true, "Require the higher-timeframe trend to agree", group=grpE)
+string htfTf    = input.timeframe("60", "Higher timeframe", group=grpE)
+int   htfLen    = input.int(50, "Higher-timeframe EMA length", group=grpE)
+bool  useSess   = input.bool(true, "Only enter during the session below (New York time)", group=grpE)
+string sessStr  = input.session("0935-1531", "Entry session (NY time)", group=grpE)
+bool  allowLong = input.bool(true, "Take longs", group=grpE)
+bool  allowShort= input.bool(true, "Take shorts", group=grpE)
+
+grpX = "Exit"
+float stopMult  = input.float(1.5, "Stop loss (x ATR 14)", step=0.1, group=grpX)
+float rrRatio   = input.float(3.0, "Target (x stop distance)", step=0.1, group=grpX)
+int   qty       = input.int(3, "Contracts (for the $ figures)", minval=1, group=grpX)
+float pointVal  = input.float(2.0, "$ per point per contract (MNQ 2, NQ 20)", group=grpX)
+
+// --- CORE MATH ---
+float ema200  = ta.ema(close, emaLen)
+float basis   = ta.sma(close, bbLength)
+float dev     = bbMult * ta.stdev(close, bbLength)
+float upperBB = basis + dev
+float lowerBB = basis - dev
+float maKC    = ta.ema(close, bbLength)
+float atrKC   = ta.sma(ta.tr(true), bbLength)
+float upperKC = maKC + atrKC * kcMult
+float lowerKC = maKC - atrKC * kcMult
+float atrVal  = ta.atr(14)
+
+bool isSqueezed      = lowerBB > lowerKC and upperBB < upperKC
+bool squeezeReleased = lowerBB < lowerKC or upperBB > upperKC
+bool sqWasOn         = math.sum(isSqueezed ? 1 : 0, sqRecent)[1] > 0
+bool squeezeFired    = squeezeReleased and sqWasOn
+
+float htfEma = request.security(syminfo.tickerid, htfTf, ta.ema(close, htfLen)[1], lookahead=barmerge.lookahead_on)
+
+bool crossUp = ta.crossover(close, upperBB)
+bool crossDn = ta.crossunder(close, lowerBB)
+bool inSess  = not useSess or not na(time(timeframe.period, sessStr, "America/New_York"))
+
+bool longSig  = allowLong  and squeezeFired and crossUp and close > ema200 and (not useHtf or close > htfEma) and inSess
+bool shortSig = allowShort and squeezeFired and crossDn and close < ema200 and (not useHtf or close < htfEma) and inSess
+
+// --- POSITION EMULATOR (stands in for the strategy's broker) ---
+var int   posDir     = 0
+var int   pendingDir = 0
+var float fillPx     = na
+var float stopPx     = na
+var float tgtPx      = na
+
+bool  closedNow = false
+float exitPx    = na
+string exitWhy  = ""
+if pendingDir != 0
+    posDir     := pendingDir
+    fillPx     := open
+    pendingDir := 0
+if posDir == 1
+    if open <= stopPx
+        exitPx := open
+        exitWhy := "STOP"
+    else if open >= tgtPx
+        exitPx := open
+        exitWhy := "TARGET"
+    else if high >= tgtPx and low <= stopPx
+        bool upFirst = high - open < open - low
+        exitPx := upFirst ? tgtPx : stopPx
+        exitWhy := upFirst ? "TARGET" : "STOP"
+    else if high >= tgtPx
+        exitPx := tgtPx
+        exitWhy := "TARGET"
+    else if low <= stopPx
+        exitPx := stopPx
+        exitWhy := "STOP"
+else if posDir == -1
+    if open >= stopPx
+        exitPx := open
+        exitWhy := "STOP"
+    else if open <= tgtPx
+        exitPx := open
+        exitWhy := "TARGET"
+    else if low <= tgtPx and high >= stopPx
+        bool upFirst = high - open < open - low
+        exitPx := upFirst ? stopPx : tgtPx
+        exitWhy := upFirst ? "STOP" : "TARGET"
+    else if low <= tgtPx
+        exitPx := tgtPx
+        exitWhy := "TARGET"
+    else if high >= stopPx
+        exitPx := stopPx
+        exitWhy := "STOP"
+int closedDir = posDir
+if not na(exitPx)
+    closedNow := true
+    posDir := 0
+
+bool goLong  = longSig  and posDir == 0
+bool goShort = shortSig and posDir == 0 and not goLong
+if goLong
+    stopPx := close - atrVal * stopMult
+    tgtPx  := close + atrVal * stopMult * rrRatio
+    pendingDir := 1
+if goShort
+    stopPx := close + atrVal * stopMult
+    tgtPx  := close - atrVal * stopMult * rrRatio
+    pendingDir := -1
+
+// --- VISUALS ---
+color c_bull = color.rgb(0, 230, 118)
+color c_bear = color.rgb(255, 23, 68)
+color c_exit = color.rgb(255, 152, 0)
+plot(ema200, "200 EMA", color.purple, 2)
+plot(useHtf ? htfEma : na, "Higher-timeframe EMA", color.new(color.orange, 20), 2, plot.style_stepline)
+bgcolor(isSqueezed ? color.new(color.purple, 94) : na, title="Squeeze ON")
+plotshape(goLong and barstate.isconfirmed, "BUY", shape.labelup, location.belowbar, c_bull, text="BUY", textcolor=color.white, size=size.small)
+plotshape(goShort and barstate.isconfirmed, "SELL", shape.labeldown, location.abovebar, c_bear, text="SELL", textcolor=color.white, size=size.small)
+bool inTrade = posDir != 0 or pendingDir != 0
+plot(inTrade ? tgtPx : na, "Target", color.new(color.green, 10), 2, plot.style_linebr)
+plot(inTrade ? stopPx : na, "Stop", color.new(color.red, 10), 2, plot.style_linebr)
+
+if closedNow and barstate.isconfirmed
+    float pts = (exitPx - fillPx) * closedDir
+    float usd = pts * pointVal * qty
+    string txt = exitWhy + "\n" + (pts >= 0 ? "+" : "") + str.tostring(pts, "#.##") + " pts  " + (usd >= 0 ? "+$" : "-$") + str.tostring(math.abs(usd), "#,##0")
+    if closedDir == 1
+        label.new(bar_index, high, txt, color=exitWhy == "TARGET" ? color.new(c_bull, 20) : c_exit, textcolor=color.black, style=label.style_label_down, size=size.small)
+    else
+        label.new(bar_index, low, txt, color=exitWhy == "TARGET" ? color.new(c_bull, 20) : c_exit, textcolor=color.black, style=label.style_label_up, size=size.small)
+
+// --- ALERTS (bar close) ---
+alertcondition(goLong, "BUY", "Squeeze Trend BUY {{ticker}} @ {{close}}")
+alertcondition(goShort, "SELL", "Squeeze Trend SELL {{ticker}} @ {{close}}")
+alertcondition(closedNow, "CLOSE (stop or target hit)", "Squeeze Trend trade closed {{ticker}}")
+if goLong or goShort
+    alert((goLong ? "BUY " : "SELL ") + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " | " + str.tostring(qty) + " contracts | stop " + str.tostring(stopPx, format.mintick) + " | target " + str.tostring(tgtPx, format.mintick), alert.freq_once_per_bar_close)
+if closedNow
+    alert("CLOSED (" + exitWhy + ") " + syminfo.ticker, alert.freq_once_per_bar_close)

@@ -1,0 +1,118 @@
+// © ayaanthegoy
+//@version=5
+strategy("5-Min NQ High-Yield Scaling Engine [v34 - Capital Scaled, max 2 contracts]", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=2, pyramiding=0, commission_type=strategy.commission.cash_per_contract, commission_value=0.87)
+
+// --- INPUTS (YOUR EXACT REGULAR PRESETS UNTOUCHED) ---
+int macroFilterPeriod    = input.int(200, title="Long-Term Trend Filter (200 EMA)")
+int bbLength             = input.int(20, title="Volatility Squeeze Lookback")
+float bbMult             = input.float(2.0, title="Bollinger Band Multiplier")
+float kcMult             = input.float(1.5, title="Keltner Channel Multiplier")
+float stopLossMultiplier = input.float(1.5, step=0.1, title="Stop Loss Multiplier (x ATR)")
+float riskRewardRatio    = input.float(3.0, step=0.1, title="Target Risk-To-Reward Ratio (1:3)")
+
+// --- POSITION SIZE (NEVER MORE THAN 2 CONTRACTS) ---
+int contracts = input.int(2, title="Contracts per trade (max 2)", minval=1, maxval=2)
+// Target 1 takes 1 contract at 1:1 when trading 2; with 1 contract the whole position rides to Target 2
+int tp1Qty = contracts >= 2 ? 1 : 0
+
+// --- MOMENTUM BACKBONE ---
+float macroEma    = ta.ema(close, macroFilterPeriod)
+bool macroBullish = close > macroEma
+bool macroBearish = close < macroEma
+
+// --- VOLATILITY COMPRESSION MATH ---
+float basis = ta.sma(close, bbLength)
+float dev   = bbMult * ta.stdev(close, bbLength)
+float upperBB = basis + dev
+float lowerBB = basis - dev
+
+float maKC    = ta.ema(close, bbLength)
+float atrKC   = ta.sma(ta.tr(true), bbLength)
+float upperKC = maKC + atrKC * kcMult
+float lowerKC = maKC - atrKC * kcMult
+
+bool isSqueezed      = (lowerBB > lowerKC) and (upperBB < upperKC)
+bool squeezeReleased = (lowerBB < lowerKC) or (upperBB > upperKC)
+float atrVal = ta.atr(14)
+
+// --- STRATEGY STATE DATA MATRIX ---
+var int systemState = 0
+var float entryPrice = 0.0
+var float calculatedStopLossPrice = 0.0
+var float calculatedTargetPrice   = 0.0
+var float partialTargetPrice = 0.0
+
+if strategy.position_size == 0.0
+    systemState := 0
+
+bool runBuy   = false
+bool runSell  = false
+
+// --- CORE BREAKOUT SIGNAL ROUTING ---
+if systemState == 0
+    if squeezeReleased and ta.crossover(close, upperBB) and macroBullish
+        runBuy := true
+        systemState := 1
+        entryPrice := close
+        calculatedStopLossPrice := close - (atrVal * stopLossMultiplier)
+        calculatedTargetPrice   := close + ((close - calculatedStopLossPrice) * riskRewardRatio)
+        partialTargetPrice := close + (atrVal * stopLossMultiplier) // 1:1 Profit Scale Milestone
+        strategy.entry("LONG", strategy.long, qty=contracts)
+
+    else if squeezeReleased and ta.crossunder(close, lowerBB) and macroBearish
+        runSell := true
+        systemState := 1
+        entryPrice := close
+        calculatedStopLossPrice := close + (atrVal * stopLossMultiplier)
+        calculatedTargetPrice   := close - ((calculatedStopLossPrice - close) * riskRewardRatio)
+        partialTargetPrice := close - (atrVal * stopLossMultiplier) // 1:1 Profit Scale Milestone
+        strategy.entry("SHORT", strategy.short, qty=contracts)
+
+// --- TWIN-BRACKET SCALE OUT EXECUTION ---
+if strategy.position_size > 0.0
+    // Target 1: take 1 of the 2 contracts off at 1:1
+    if tp1Qty > 0
+        strategy.exit("TP1 LONG", "LONG", qty=tp1Qty, limit=partialTargetPrice, stop=calculatedStopLossPrice)
+    // Target 2: hold the remaining contract for the full 1:3 run with an automated Breakeven protection floor
+    float dynamicStop = high >= partialTargetPrice ? entryPrice : calculatedStopLossPrice
+    strategy.exit("TP2 LONG", "LONG", limit=calculatedTargetPrice, stop=dynamicStop)
+
+if strategy.position_size < 0.0
+    // Target 1: take 1 of the 2 contracts off at 1:1
+    if tp1Qty > 0
+        strategy.exit("TP1 SHORT", "SHORT", qty=tp1Qty, limit=partialTargetPrice, stop=calculatedStopLossPrice)
+    // Target 2: hold the remaining contract for the full 1:3 run with an automated Breakeven protection ceiling
+    float dynamicStop = low <= partialTargetPrice ? entryPrice : calculatedStopLossPrice
+    strategy.exit("TP2 SHORT", "SHORT", limit=calculatedTargetPrice, stop=dynamicStop)
+
+// --- VISUAL SCHEMATIC RENDERING ---
+color c_bull   = color.rgb(0, 230, 118)
+color c_bear   = color.rgb(255, 23, 68)
+color c_exit   = color.rgb(255, 152, 0)
+
+plot(macroEma, title="Macro Trend Baseline", color=color.purple, linewidth=3)
+bgcolor(isSqueezed ? color.new(color.purple, 94) : na, title="Compression Highlight")
+
+plotshape(runBuy, title="Initial Buy Tag", style=shape.labelup, location=location.belowbar, color=c_bull, text="BUY START", textcolor=color.white, size=size.small)
+plotshape(runSell, title="Initial Sell Tag", style=shape.labeldown, location=location.abovebar, color=c_bear, text="SELL START", textcolor=color.white, size=size.small)
+
+plot(strategy.position_size != 0.0 ? calculatedTargetPrice : na, title="Active Profit Target", color=color.new(color.green, 10), style=plot.style_linebr, linewidth=2)
+plot(strategy.position_size != 0.0 ? (high >= partialTargetPrice or low <= partialTargetPrice ? entryPrice : calculatedStopLossPrice) : na, title="Active Stop Loss Risk", color=high >= partialTargetPrice or low <= partialTargetPrice ? color.yellow : color.red, style=plot.style_linebr, linewidth=2)
+
+// --- RAW DATA CALCULATION VECTOR ---
+var float lastPosSize = 0.0
+bool tradeClosedThisBar = (lastPosSize != 0.0 and strategy.position_size == 0.0)
+bool closedWasLong      = (lastPosSize > 0.0 and strategy.position_size == 0.0)
+bool closedWasShort     = (lastPosSize < 0.0 and strategy.position_size == 0.0)
+
+if tradeClosedThisBar and entryPrice != 0.0
+    if closedWasLong
+        float pPctLong = ((close - entryPrice) / entryPrice) * 100
+        string txtLong = "CLOSE\n" + (pPctLong >= 0 ? "+" : "") + str.tostring(pPctLong, "#.##") + "%"
+        label.new(x=bar_index, y=high, text=txtLong, color=c_exit, textcolor=color.black, style=label.style_label_down, size=size.normal)
+    if closedWasShort
+        float pPctShort = ((entryPrice - close) / entryPrice) * 100
+        string txtShort = "CLOSE\n" + (pPctShort >= 0 ? "+" : "") + str.tostring(pPctShort, "#.##") + "%"
+        label.new(x=bar_index, y=low, text=txtShort, color=c_exit, textcolor=color.black, style=label.style_label_up, size=size.normal)
+
+lastPosSize := strategy.position_size

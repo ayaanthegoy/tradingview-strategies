@@ -1,0 +1,64 @@
+//@version=5
+strategy("AI Math Matrix Scalper", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=2.50)
+
+// === ADVANCED MATHEMATICAL INPUTS ===
+hmaLength   = input.int(55, title="Hull Mathematical Trend Length")
+cmoLength   = input.int(14, title="Chande Momentum Oscillator Length")
+cmoLevel    = input.int(30, title="Chande Momentum Threshold")
+atrLength   = input.int(14, title="Volatility (ATR) Matrix Length")
+slMultiplier = input.float(2.2, title="Mathematical SL Multiplier")
+tpMultiplier = input.float(3.5, title="Mathematical TP Multiplier")
+
+// === COMPLEX MATH CALCULATIONS ===
+// Hull Moving Average Formula: WMA(2*WMA(n/2) - WMA(n)) root-n smoothed
+mathHMA(src, len) =>
+    halfLen = int(len / 2)
+    sqrtLen = int(math.sqrt(len))
+    wma1 = ta.wma(src, halfLen)
+    wma2 = ta.wma(src, len)
+    ta.wma(2 * wma1 - wma2, sqrtLen)
+
+trendMatrix = mathHMA(close, hmaLength)
+
+// Chande Momentum Oscillator Formula: (Sum(Up) - Sum(Down)) / (Sum(Up) + Sum(Down)) * 100
+mathCMO(src, len) =>
+    m1 = ta.change(src)
+    upSum = ta.cum(m1 > 0 ? m1 : 0) - ta.cum(m1 > 0 ? m1 : 0)[len]
+    downSum = ta.cum(m1 < 0 ? -m1 : 0) - ta.cum(m1 < 0 ? -m1 : 0)[len]
+    cmo = ((upSum - downSum) / (upSum + downSum)) * 100
+    cmo
+
+momentumMatrix = mathCMO(close, cmoLength)
+atrValue       = ta.atr(atrLength)
+
+// === VISUAL ANCHORS ===
+plot(trendMatrix, color=close > trendMatrix ? color.green : color.red, linewidth=2, title="HMA Math Trend Matrix")
+
+// === EXECUTION TRIGGERS ===
+// Session filter to target institutional peak volume
+is_prime_hours = not na(time(timeframe.period, "0930-1600:23456"))
+
+// Math-validated crossover triggers
+longEntry  = (close > trendMatrix) and ta.crossover(momentumMatrix, -cmoLevel) and is_prime_hours
+shortEntry = (close < trendMatrix) and ta.crossunder(momentumMatrix, cmoLevel) and is_prime_hours
+
+// === DYNAMIC RISK MODULE ===
+var float mathSL = na
+var float mathTP = na
+
+if (longEntry and strategy.position_size == 0)
+    mathSL := close - (atrValue * slMultiplier)
+    mathTP := close + (atrValue * tpMultiplier)
+    strategy.entry("Math Long Entry", strategy.long)
+
+if (shortEntry and strategy.position_size == 0)
+    mathSL := close + (atrValue * slMultiplier)
+    mathTP := close - (atrValue * tpMultiplier)
+    strategy.entry("Math Short Entry", strategy.short)
+
+// Execution of structural Close Signals using standard exchange bracket mechanics
+if (strategy.position_size > 0)
+    strategy.exit("Close Long", "Math Long Entry", stop=mathSL, limit=mathTP)
+
+if (strategy.position_size < 0)
+    strategy.exit("Close Short", "Math Short Entry", stop=mathSL, limit=mathTP)

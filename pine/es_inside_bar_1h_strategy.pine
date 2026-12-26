@@ -1,0 +1,137 @@
+//@version=5
+// ES / MES 1-hour Inside Bar Breakout (price action only)
+// Built and backtested 2026-11-16 on S&P 1-minute data, 2017 - Oct 2026, 1 ES, $30 round-trip costs:
+//   Research 2017-2024: PF 1.12, 45% win, +$12.6k, max DD ~$8.5k, 8/10 years >= breakeven
+//   Exam 2025-Oct 2026: PF 1.36, 53% win, +$12.7k, 109 trades
+//   With 2 ticks slippage per side the research period is only breakeven -> small edge, keep costs low.
+// Rules (chart: 1 hour, ES1! or MES1!, New York session times):
+//   1. Mother bar = an RTH bar (09:00-16:00 hourly bars). Next bar is INSIDE it (high <= mother high, low >= mother low).
+//   2. Day direction = inside bar close vs the 09:30 RTH open. Above -> only longs, below -> only shorts.
+//   3. Buy-stop 1 tick above the mother high (or sell-stop 1 tick below the mother low), valid for the NEXT bar only.
+//   4. Stop = 1 tick beyond the other side of the mother bar. Target = 2R. Flat at 16:00 NY.
+//   5. No inside bars starting 15:00 or later. Max 3 trades per day, one at a time.
+strategy("ES Inside Bar Breakout 1H", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1,
+     commission_type=strategy.commission.cash_per_contract, commission_value=2.50, slippage=1,
+     process_orders_on_close=true, max_labels_count=500)
+
+// === INPUTS ===
+rMult      = input.float(2.0, "Target (R multiple)", minval=0.5, step=0.5)
+useTarget  = input.bool(true, "Use target (off = hold to 16:00)")
+useDayDir  = input.bool(true, "Trade only in day direction (vs 09:30 open)")
+maxPerDay  = input.int(3, "Max trades per day", minval=1)
+showLabels = input.bool(true, "Show BUY / SELL / CLOSE labels")
+
+NY   = "America/New_York"
+tick = syminfo.mintick
+
+// === SESSION HELPERS (bar start/end in NY minutes) ===
+tfMin    = timeframe.in_seconds() / 60
+startMin = hour(time, NY) * 60 + minute(time, NY)
+endMin   = startMin + tfMin
+isRTH    = endMin > 570 and startMin < 960          // bar overlaps 09:30-16:00
+newDay   = ta.change(time("D")) != 0
+
+// 09:30 RTH open (from 30-min sub-bars on a 1H chart)
+lowerTF = timeframe.in_seconds() > 1800 ? "30" : timeframe.period
+o930arr = request.security_lower_tf(syminfo.tickerid, lowerTF, (hour(time, NY) == 9 and minute(time, NY) == 30) ? open : na)
+var float rthOpen = na
+var int   tradesToday = 0
+if newDay
+    rthOpen := na
+    tradesToday := 0
+if array.size(o930arr) > 0
+    for v in o930arr
+        if not na(v)
+            rthOpen := v
+
+// === INSIDE BAR SETUP ===
+motherRTH = isRTH[1] and not newDay
+isInside  = high <= high[1] and low >= low[1]
+setupOK   = isRTH and motherRTH and isInside and startMin < 900 and not na(rthOpen)
+bias      = close - rthOpen
+goLong    = setupOK and (not useDayDir or bias > 0)
+goShort   = setupOK and (not useDayDir or bias < 0)
+
+mHigh = high[1] + tick
+mLow  = low[1] - tick
+
+var float slPrice = na
+var float tpPrice = na
+var float plannedEntry = na
+var int   orderBar = na
+flat = strategy.position_size == 0
+justClosed = strategy.closedtrades > strategy.closedtrades[1]
+
+// cancel an unfilled breakout order after its one bar
+if flat and not na(orderBar) and bar_index > orderBar
+    strategy.cancel("Long")
+    strategy.cancel("Short")
+    orderBar := na
+
+if flat and na(orderBar) and not justClosed and tradesToday < maxPerDay
+    if goLong and not goShort
+        plannedEntry := mHigh
+        slPrice := mLow
+        tpPrice := useTarget ? mHigh + rMult * (mHigh - mLow) : na
+        strategy.entry("Long", strategy.long, stop=mHigh)
+        strategy.exit("XL", "Long", stop=slPrice, limit=tpPrice)
+        orderBar := bar_index
+    else if goShort and not goLong
+        plannedEntry := mLow
+        slPrice := mHigh
+        tpPrice := useTarget ? mLow - rMult * (mHigh - mLow) : na
+        strategy.entry("Short", strategy.short, stop=mLow)
+        strategy.exit("XS", "Short", stop=slPrice, limit=tpPrice)
+        orderBar := bar_index
+    else if goLong and goShort   // day-direction filter off: bracket both sides (OCA)
+        slPrice := na
+        strategy.entry("Long", strategy.long, stop=mHigh, oca_name="IB", oca_type=strategy.oca.cancel)
+        strategy.entry("Short", strategy.short, stop=mLow, oca_name="IB", oca_type=strategy.oca.cancel)
+        strategy.exit("XL", "Long", stop=mLow, limit=useTarget ? mHigh + rMult * (mHigh - mLow) : na)
+        strategy.exit("XS", "Short", stop=mHigh, limit=useTarget ? mLow - rMult * (mHigh - mLow) : na)
+        orderBar := bar_index
+
+// on fill: count the trade and re-anchor the target to the real fill price
+if not flat and strategy.position_size[1] == 0
+    tradesToday += 1
+    orderBar := na
+    avg = strategy.position_avg_price
+    if strategy.position_size > 0
+        sl = na(slPrice) ? low[1] - tick : slPrice
+        slPrice := sl
+        tpPrice := useTarget ? avg + rMult * (avg - sl) : na
+        strategy.exit("XL", "Long", stop=slPrice, limit=tpPrice)
+    else
+        sl = na(slPrice) ? high[1] + tick : slPrice
+        slPrice := sl
+        tpPrice := useTarget ? avg - rMult * (sl - avg) : na
+        strategy.exit("XS", "Short", stop=slPrice, limit=tpPrice)
+
+// flat by 16:00 NY (close of the last RTH bar)
+if not flat and isRTH and endMin >= 960
+    strategy.close_all(comment="EOD")
+if flat and isRTH and endMin >= 960
+    strategy.cancel("Long")
+    strategy.cancel("Short")
+    orderBar := na
+
+// === VISUALS ===
+plot(not flat ? slPrice : na, "Stop", color.red, 2, plot.style_linebr)
+plot(not flat ? tpPrice : na, "Target", color.green, 2, plot.style_linebr)
+plot(rthOpen, "09:30 open", color.new(color.gray, 40), 1, plot.style_linebr)
+bgcolor(setupOK ? color.new(color.yellow, 85) : na, title="Inside bar")
+
+if showLabels and not flat and strategy.position_size[1] == 0
+    if strategy.position_size > 0
+        label.new(bar_index, low, "BUY", style=label.style_label_up, color=color.green, textcolor=color.white, size=size.normal)
+    else
+        label.new(bar_index, high, "SELL", style=label.style_label_down, color=color.red, textcolor=color.white, size=size.normal)
+
+var int closedCount = 0
+if strategy.closedtrades > closedCount
+    for k = closedCount to strategy.closedtrades - 1
+        float pnl = strategy.closedtrades.profit(k)
+        bool wasLong = strategy.closedtrades.size(k) > 0
+        if showLabels
+            label.new(bar_index, wasLong ? high : low, "CLOSE\n" + (pnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(pnl), "#,##0"), style=wasLong ? label.style_label_down : label.style_label_up, color=color.yellow, textcolor=color.black, size=size.normal)
+    closedCount := strategy.closedtrades

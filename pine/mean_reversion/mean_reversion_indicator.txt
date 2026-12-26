@@ -1,0 +1,132 @@
+//@version=5
+// Indicator twin of "AI S&P 500 - Mean Reversion Engine" (mean_reversion_strategy.txt).
+// Same signals, same BUY / SELL look, and a CLOSE label with the trade's profit or loss.
+// It copies the strategy's order handling so the labels match the Strategy Tester:
+//   - entry at the next bar's open after the signal
+//   - stop and target are live from the entry bar (sent together with the entry)
+//   - target = middle line at the signal bar, stop = 1.5 x ta.atr(14) called inside the signal block
+//     (like the strategy, the first 13 trades of each side have no stop)
+//   - stop and target inside the same bar: TradingView's rule (high nearer the open -> high first)
+indicator("AI S&P 500 - Mean Reversion Engine (Signals)", overlay=true, max_labels_count=500)
+
+// === ADAPTIVE MEAN REVERSION INPUTS ===
+basisLength   = input.int(20, title="Statistical Basis Length")
+stdDevMult    = input.float(2.65, title="Volatility Band Deviation (Sigma)")
+rsiLength     = input.int(8, title="Exhaustion RSI Length")
+oversoldLevel = input.int(20, title="Extreme Panic Threshold")
+overboughtLevel = input.int(70, title="Extreme Greed Threshold")
+commission    = input.float(2.50, title="Commission per contract per side ($)", group="Profit / loss")
+contracts     = input.int(1, title="Contracts", minval=1, group="Profit / loss")
+
+// === REVERSION MATHEMATICS ===
+basis = ta.sma(close, basisLength)
+dev   = stdDevMult * ta.stdev(close, basisLength)
+upperBand = basis + dev
+lowerBand = basis - dev
+
+exhaustionRSI = ta.rsi(close, rsiLength)
+
+plot(basis, color=color.gray, title="Fair Value Basis")
+plot(upperBand, color=color.red, title="Extreme Upper Boundary")
+plot(lowerBand, color=color.green, title="Extreme Lower Boundary")
+
+// === EXECUTION CONTROL ===
+is_prime_hours   = not na(time(timeframe.period, "0945-1545:23456"))
+bar_is_confirmed = barstate.isconfirmed
+
+longEntry  = (close < lowerBand) and (exhaustionRSI < oversoldLevel) and is_prime_hours and bar_is_confirmed
+shortEntry = (close > upperBand) and (exhaustionRSI > overboughtLevel) and is_prime_hours and bar_is_confirmed
+
+// === POSITION TRACKING (mirrors the strategy) ===
+var int   pos     = 0       // 1 long, -1 short, 0 flat
+var int   pend    = 0       // entry waiting for the next open
+var float pendSL  = na
+var float pendTP  = na
+var float entryPx = na
+var float sl      = na
+var float tp      = na
+bool closeLong  = false
+bool closeShort = false
+
+// 1) an entry signalled on the previous bar fills at this bar's open
+if pend != 0
+    pos := pend
+    entryPx := open
+    sl := pendSL
+    tp := pendTP
+    pend := 0
+
+// 2) stop / target (live from the entry bar)
+if pos != 0
+    int   kind  = 0         // 1 target, -1 stop
+    float px    = na
+    bool  hasSL = not na(sl)
+    if pos == 1
+        if hasSL and open <= sl
+            kind := -1
+            px := open
+        else if open >= tp
+            kind := 1
+            px := open
+        else
+            bool hs = hasSL and low <= sl
+            bool ht = high >= tp
+            if hs and ht
+                kind := (high - open) < (open - low) ? 1 : -1
+            else if hs
+                kind := -1
+            else if ht
+                kind := 1
+            if kind != 0
+                px := kind == 1 ? tp : sl
+    else
+        if hasSL and open >= sl
+            kind := -1
+            px := open
+        else if open <= tp
+            kind := 1
+            px := open
+        else
+            bool hs = hasSL and high >= sl
+            bool ht = low <= tp
+            if hs and ht
+                kind := (high - open) < (open - low) ? -1 : 1
+            else if hs
+                kind := -1
+            else if ht
+                kind := 1
+            if kind != 0
+                px := kind == 1 ? tp : sl
+    if kind != 0
+        float pnl = (px - entryPx) * pos * syminfo.pointvalue * contracts - 2 * commission * contracts
+        label.new(bar_index, pos == 1 ? high : low, "CLOSE\n" + (pnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(pnl), "#,##0"), style=pos == 1 ? label.style_label_down : label.style_label_up, color=color.yellow, textcolor=color.black, size=size.normal)
+        closeLong := pos == 1
+        closeShort := pos == -1
+        pos := 0
+
+// === CHRONOLOGICAL RISK BRACKET ===
+var float mathSL = na
+var float mathTP = na
+
+if (longEntry and pos == 0)
+    mathTP := basis
+    mathSL := close - (ta.atr(14) * 1.5)
+    pend := 1
+    pendSL := mathSL
+    pendTP := mathTP
+
+if (shortEntry and pos == 0)
+    mathTP := basis
+    mathSL := close + (ta.atr(14) * 1.5)
+    pend := -1
+    pendSL := mathSL
+    pendTP := mathTP
+
+// Label Plots
+plotshape(longEntry and pos == 0, title="Buy Shape", style=shape.labelup, location=location.belowbar, color=color.green, text="BUY", textcolor=color.white, size=size.normal)
+plotshape(shortEntry and pos == 0, title="Sell Shape", style=shape.labeldown, location=location.abovebar, color=color.red, text="SELL", textcolor=color.white, size=size.normal)
+
+// === ALERTS ===
+alertcondition(longEntry and pos == 0, title="BUY", message="Mean Reversion BUY on {{ticker}}")
+alertcondition(shortEntry and pos == 0, title="SELL", message="Mean Reversion SELL on {{ticker}}")
+alertcondition(closeLong or closeShort, title="CLOSE", message="Mean Reversion CLOSE on {{ticker}}")

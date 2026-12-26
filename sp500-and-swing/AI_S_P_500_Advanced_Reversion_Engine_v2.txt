@@ -1,0 +1,67 @@
+//@version=5
+strategy("AI S&P 500 - Advanced Reversion Engine v2", overlay=true, initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=2.50, max_labels_count=500)
+
+// === CORE MEAN REVERSION PARAMETERS ===
+basisLength     = input.int(20, title="Basis Length (SMA)")
+stdDevMult      = input.float(2.65, title="Band Deviation (Sigma)")
+rsiLength       = input.int(8, title="Exhaustion RSI Length")
+oversoldLevel   = input.int(20, title="Panic RSI Threshold")
+overboughtLevel = input.int(70, title="Greed RSI Threshold")
+
+// === VOLATILITY EXPANSION BLOCKER ===
+// Blocks trades if bands are opening up too rapidly (preventing "falling knife" entries)
+volatilityLookback = input.int(5, title="Volatility Slope Lookback")
+maxBandExpansion   = input.float(35.0, title="Max Allowed Band Expansion (%)")
+
+// === REVERSION MATH ===
+basis     = ta.sma(close, basisLength)
+dev       = ta.stdev(close, basisLength)
+upperBand = basis + (stdDevMult * dev)
+lowerBand = basis - (stdDevMult * dev)
+exhaustionRSI = ta.rsi(close, rsiLength)
+
+// Calculate how fast the bands are expanding
+bandWidth = (upperBand - lowerBand) / basis * 100
+bandExpansionRate = bandWidth - ta.valuewhen(barstate.isconfirmed, bandWidth, volatilityLookback)
+safeVolatility = bandExpansionRate < maxBandExpansion
+
+// Plot Boundaries
+plot(basis, color=color.blue, title="Fair Value Basis")
+plot(upperBand, color=color.red, title="Upper Boundary")
+plot(lowerBand, color=color.green, title="Lower Boundary")
+
+// === EXECUTION FILTERS ===
+is_prime_hours   = not na(time(timeframe.period, "0945-1545:23456"))
+bar_is_confirmed = barstate.isconfirmed
+
+// Core Logic: Only trigger if the market isn't violently exploding/expanding
+longEntry  = (close < lowerBand) and (exhaustionRSI < oversoldLevel) and is_prime_hours and bar_is_confirmed and safeVolatility
+shortEntry = (close > upperBand) and (exhaustionRSI > overboughtLevel) and is_prime_hours and bar_is_confirmed and safeVolatility
+
+// === TRADE EXECUTION & DYNAMIC REVERSION TARGETS ===
+isFlat = (strategy.position_size == 0)
+
+if (longEntry and isFlat)
+    strategy.entry("Reversion Long", strategy.long)
+
+if (shortEntry and isFlat)
+    strategy.entry("Reversion Short", strategy.short)
+
+// Real-Time Dynamic Target Tracking (Updates orders relative to the moving basis line)
+if (strategy.position_size > 0)
+    strategy.exit("Exit Long", "Reversion Long", limit=basis)
+else if (strategy.position_size < 0)
+    strategy.exit("Exit Short", "Reversion Short", limit=basis)
+
+// === PLOT SELECTION MARKERS ===
+plotshape(longEntry and isFlat, title="Buy Shape", style=shape.labelup, location=location.belowbar, color=color.green, text="BUY", textcolor=color.white, size=size.normal)
+plotshape(shortEntry and isFlat, title="Sell Shape", style=shape.labeldown, location=location.abovebar, color=color.red, text="SELL", textcolor=color.white, size=size.normal)
+
+// === PNL LOGGING DISPLAY ===
+var int closedCount = 0
+if strategy.closedtrades > closedCount
+    for k = closedCount to strategy.closedtrades - 1
+        float pnl   = strategy.closedtrades.profit(k)
+        bool isLong = strategy.closedtrades.size(k) > 0
+        label.new(bar_index, isLong ? high : low, "CLOSE\n" + (pnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(pnl), "#,##0"), style=isLong ? label.style_label_down : label.style_label_up, color=color.yellow, textcolor=color.black, size=size.normal)
+    closedCount := strategy.closedtrades

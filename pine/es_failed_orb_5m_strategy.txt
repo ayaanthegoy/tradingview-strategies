@@ -1,0 +1,110 @@
+//@version=5
+// ES / MES 5-minute Failed Opening-Range Breakout (price action only, no Premium features)
+// Backtested 2026-11-16 on S&P 1-minute data, 2017 - Oct 2026, 1 ES, $30 round-trip costs:
+//   Research 2017-2024: PF 1.12, 23% win, +$39k, max DD ~$25k, profitable 4 of 8 years
+//   Exam 2025-Oct 2026: PF 1.42, 24% win, +$54k, 421 trades
+//   Few big winners pay for many small losses (median stop only ~4 pts). With 2 ticks slippage per side
+//   the research period is breakeven -> small, fragile edge. Use MES (DD ~$2.5k) until it proves itself.
+// Rules (chart: 5 minutes, ES1! or MES1!, New York times):
+//   1. Opening range (OR) = high/low of 09:30-10:30.
+//   2. After 10:30, price trades above the OR high, then a bar CLOSES back below it -> SHORT next bar open.
+//      (Mirror: trades below the OR low, then closes back above it -> LONG.)
+//   3. Stop = 1 tick beyond the most extreme price reached outside the OR. No target: hold to 16:00.
+//   4. One long and one short setup per day max, one position at a time, no new signals after 14:00.
+strategy("ES Failed ORB 5m", overlay=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1,
+     commission_type=strategy.commission.cash_per_contract, commission_value=2.50, slippage=1, max_labels_count=500)
+
+// === INPUTS ===
+orMinutes  = input.int(60, "Opening range length (minutes)", minval=5, step=5)
+lastSignal = input.int(14, "No new signals from (NY hour)", minval=11, maxval=15)
+minRiskPts = input.float(1.0, "Skip trades with stop closer than (points)", minval=0)
+showLabels = input.bool(true, "Show BUY / SELL / CLOSE labels")
+
+NY   = "America/New_York"
+tick = syminfo.mintick
+
+// === SESSION HELPERS (bar start in NY minutes) ===
+tfMin    = timeframe.in_seconds() / 60
+startMin = hour(time, NY) * 60 + minute(time, NY)
+endMin   = startMin + tfMin
+inOR     = startMin >= 570 and startMin < 570 + orMinutes
+afterOR  = startMin >= 570 + orMinutes and startMin < 960
+isLastRTHBar = startMin < 960 and endMin >= 960
+newDay   = ta.change(time("D")) != 0
+
+var float orH = na
+var float orL = na
+var float upExt = na
+var float dnExt = na
+var bool  usedShort = false
+var bool  usedLong = false
+var float slPrice = na
+
+if newDay
+    orH := na
+    orL := na
+    upExt := na
+    dnExt := na
+    usedShort := false
+    usedLong := false
+
+// build the opening range
+if inOR
+    orH := na(orH) ? high : math.max(orH, high)
+    orL := na(orL) ? low : math.min(orL, low)
+
+// track how far price went outside the range
+if afterOR and not na(orH)
+    if high > orH
+        upExt := na(upExt) ? high : math.max(upExt, high)
+    if low < orL
+        dnExt := na(dnExt) ? low : math.min(dnExt, low)
+
+flat = strategy.position_size == 0
+canSignal = afterOR and flat and startMin < lastSignal * 60 and not isLastRTHBar and not na(orH)
+
+shortSig = canSignal and not usedShort and not na(upExt) and close < orH
+longSig  = canSignal and not shortSig and not usedLong and not na(dnExt) and close > orL
+
+tookShort = false
+tookLong = false
+if shortSig
+    usedShort := true
+    sl = upExt + tick
+    if sl - close >= minRiskPts
+        slPrice := sl
+        tookShort := true
+        strategy.entry("Short", strategy.short)
+        strategy.exit("XS", "Short", stop=sl)
+if longSig
+    usedLong := true
+    sl = dnExt - tick
+    if close - sl >= minRiskPts
+        slPrice := sl
+        tookLong := true
+        strategy.entry("Long", strategy.long)
+        strategy.exit("XL", "Long", stop=sl)
+
+// flat at 16:00 NY (fills at the close of the 15:55 bar)
+if isLastRTHBar and not flat
+    strategy.close_all(comment="EOD", immediately=true)
+
+// === VISUALS ===
+plot(afterOR ? orH : na, "OR high", color.new(color.blue, 30), 1, plot.style_linebr)
+plot(afterOR ? orL : na, "OR low", color.new(color.blue, 30), 1, plot.style_linebr)
+plot(not flat ? slPrice : na, "Stop", color.red, 2, plot.style_linebr)
+bgcolor(inOR ? color.new(color.blue, 92) : na, title="Opening range")
+
+if showLabels and tookShort
+    label.new(bar_index, high, "SELL", style=label.style_label_down, color=color.red, textcolor=color.white, size=size.normal)
+if showLabels and tookLong
+    label.new(bar_index, low, "BUY", style=label.style_label_up, color=color.green, textcolor=color.white, size=size.normal)
+
+var int closedCount = 0
+if strategy.closedtrades > closedCount
+    for k = closedCount to strategy.closedtrades - 1
+        float pnl = strategy.closedtrades.profit(k)
+        bool wasLong = strategy.closedtrades.size(k) > 0
+        if showLabels
+            label.new(bar_index, wasLong ? high : low, "CLOSE\n" + (pnl >= 0 ? "+$" : "-$") + str.tostring(math.abs(pnl), "#,##0"), style=wasLong ? label.style_label_down : label.style_label_up, color=color.yellow, textcolor=color.black, size=size.normal)
+    closedCount := strategy.closedtrades

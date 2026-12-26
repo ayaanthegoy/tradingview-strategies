@@ -1,0 +1,217 @@
+//@version=6
+// ═════════════════════════════════════════════════════════════════════════════
+// NQ Trend-Day Pyramid — catches big trend days, adds to winners, stops small losers
+// Entry: noise-area momentum (Zarattini, Aziz & Barbon 2024): at each half-hour close from 10:00 to 15:00 New York,
+//   BUY if price is above the day's "normal noise" band (average move from the open at this time of day, last 14 days),
+//   SELL if below it — only WITH the trend (price on the same side of the session average price and the 200 EMA).
+// Management: start with 1 unit, stop 0.05% of price (~12 pts); ADD 1 unit every +0.05% in your favour (max 9 units),
+//   the stop for the whole position moves to (last add − 0.05%); exit at the stop or 15:55 New York.
+//   Max 3 attempts a day; no new attempts after the day is down the daily limit.
+// Tested on Nasdaq-100 1-minute data 2017 → Mar 2026 (per 1 NQ starting unit, $15 per contract round trip):
+//   1,405 trading days · 24% winning days · +$18,090 per year · best day +$25,202 · worst day −$679 · max drawdown −$17,211
+//   locked exam Apr–Sep 2026: 74 days · +$75 per day average · best day +$15,043
+// Most days are small losses; the profit comes from the occasional big trend day. For NQ1!/MNQ1! 1-minute charts.
+// ═════════════════════════════════════════════════════════════════════════════
+indicator("NQ Trend-Day Pyramid", shorttitle = "NQ Trend", overlay = true, max_labels_count = 500, max_lines_count = 500)
+
+// ── SETTINGS ─────────────────────────────────────────────────────────────────
+grpS     = "Strategy (tested defaults)"
+stopPct  = input.float(0.05, "Stop / Add Distance (% of price)", step = 0.01, tooltip = "0.05% ≈ 12 NQ points at 24,700. Tested default.", group = grpS)
+maxUnits = input.int(9, "Max Units (start 1, add up to)", minval = 1, maxval = 20, group = grpS)
+dayLimPt = input.float(15, "Daily Loss Limit (points per unit)", minval = 1, tooltip = "15 points = $300 on 1 NQ, $30 on 1 MNQ (tested default). After the day is down this much, no new trades today.", group = grpS)
+maxTries = input.int(3, "Max Attempts Per Day", minval = 1, group = grpS)
+useTrend = input.bool(true, "Only Trade With The Trend", tooltip = "Session average price and 200 EMA must agree with the direction. Tested: needed to stay profitable in 2026.", group = grpS)
+grpM     = "Money"
+contract = input.string("NQ", "Contract", options = ["NQ", "MNQ"], group = grpM)
+unitQty  = input.int(1, "Contracts Per Unit", minval = 1, group = grpM)
+costPer  = input.float(15, "Cost Per Contract Round Trip ($)", tooltip = "Commission + slippage. Use about 2 for MNQ.", group = grpM)
+grpV     = "Visuals"
+showBand = input.bool(true, "Show Noise Bands", group = grpV)
+bullCol  = input.color(#00C853, "Long",  inline = "c", group = grpV)
+bearCol  = input.color(#D50000, "Short", inline = "c", group = grpV)
+addCol   = input.color(#00E5FF, "Add",   inline = "c", group = grpV)
+exitCol  = input.color(#FFD54F, "Close", inline = "c", group = grpV)
+
+float PV = contract == "NQ" ? 20.0 : 2.0
+string NYZ = "America/New_York"
+bool tfOk = timeframe.period == "1"
+
+// ── NOISE BAND (needs 14 days of history → computed on the 30-minute chart) ─────
+// Returns, for the half-hour slot that comes NEXT after this 30-minute bar, the average |close / 9:30 open − 1|
+// at that same time of day over the previous 14 New York sessions.
+noiseNext() =>
+    var array<float> hist = array.new<float>(15 * 13, na)
+    var float rOpen = na
+    var int   nDays = 0
+    var int   lastOpenDay = na
+    int   oMod  = hour(time, NYZ) * 60 + minute(time, NYZ)
+    int   cMod  = hour(time_close, NYZ) * 60 + minute(time_close, NYZ)
+    int   today = year(time, NYZ) * 10000 + month(time, NYZ) * 100 + dayofmonth(time, NYZ)
+    if oMod == 570
+        int newRow = nDays % 15
+        for k = 0 to 12
+            array.set(hist, newRow * 13 + k, na)
+        rOpen := open
+        lastOpenDay := today
+        nDays += 1
+    bool started = not na(lastOpenDay) and today == lastOpenDay and oMod >= 570
+    int slot = (cMod - 600) / 30
+    if started and cMod >= 600 and cMod <= 960 and (cMod - 600) % 30 == 0 and not na(rOpen)
+        array.set(hist, ((nDays - 1) % 15) * 13 + slot, math.abs(close / rOpen - 1))
+    int ns = (cMod + 30 - 600) / 30
+    int cur = started ? nDays - 1 : nDays
+    float out = na
+    if (cMod + 30 - 600) % 30 == 0 and ns >= 0 and ns <= 12 and cur >= 14
+        float sum = 0.0
+        int   cnt = 0
+        for k = 1 to 14
+            float v = array.get(hist, ((cur - k) % 15) * 13 + ns)
+            if not na(v)
+                sum += v
+                cnt += 1
+        out := cnt > 0 ? sum / cnt : na
+    out[1]                                         // value of the previous, COMPLETED 30-minute bar (no repainting)
+
+float sigma = request.security(syminfo.tickerid, "30", noiseNext(), lookahead = barmerge.lookahead_on)
+
+// ── SESSION LEVELS (1-minute chart) ────────────────────────────────────────────
+float nyMod = hour(time, NYZ) * 60 + minute(time, NYZ)
+int   nyDay = year(time, NYZ) * 10000 + month(time, NYZ) * 100 + dayofmonth(time, NYZ)
+var int   curDay = na
+var float rthC = na
+var float pdC  = na
+var float dOpen = na
+var float twSum = 0.0
+var int   twN   = 0
+bool newDay = nyDay != curDay
+if newDay
+    if not na(curDay) and not na(rthC)
+        pdC := rthC
+    curDay := nyDay
+    rthC := na
+    dOpen := na
+    twSum := 0.0
+    twN := 0
+bool inRth = nyMod >= 570 and nyMod < 960
+if inRth
+    if na(dOpen)
+        dOpen := open
+    rthC := close
+    twSum += hlc3
+    twN += 1
+float sessAvg = twN > 0 and inRth ? twSum / twN : na
+float e200 = ta.ema(close, 200)
+float ub = not na(dOpen) and not na(pdC) ? math.max(dOpen, pdC) * (1 + sigma) : na
+float lb = not na(dOpen) and not na(pdC) ? math.min(dOpen, pdC) * (1 - sigma) : na
+
+// ── TRADE MANAGEMENT (same rules as the test) ─────────────────────────────────
+var int   pos = 0
+var int   nFills = 0
+var float sumFills = 0.0
+var float stopPx = na
+var float nxtAdd = na
+var float stepPx = na           // stop/add distance, fixed at entry (as tested)
+var int   pendDir = 0
+var float dayPts = 0.0          // day's result in points per unit (incl. costs, converted)
+var int   attempts = 0
+var int   lastExitBar = na
+var float chartUsd = 0.0
+var int   daysTraded = 0
+var int   winDays = 0
+if newDay
+    if attempts > 0
+        daysTraded += 1
+        winDays += dayPts > 0 ? 1 : 0
+    dayPts := 0.0
+    attempts := 0
+
+float costPts = costPer / PV     // cost per contract in points
+if tfOk and pendDir != 0 and pos == 0
+    pos := pendDir
+    float e = open
+    nFills := 1
+    sumFills := e
+    stepPx := stopPct / 100 * e
+    stopPx := e - pos * stepPx
+    nxtAdd := e + pos * stepPx
+    pendDir := 0
+    label.new(bar_index, pos == 1 ? low : high, (pos == 1 ? "BUY" : "SELL") + "\n" + str.tostring(unitQty) + " " + contract, style = pos == 1 ? label.style_label_up : label.style_label_down,
+              color = pos == 1 ? bullCol : bearCol, textcolor = color.white, size = size.normal, tooltip = "Trend breakout. Stop " + str.tostring(stopPx, format.mintick))
+
+bool  exitNow = false
+float exitPx = na
+string why = ""
+if tfOk and pos != 0
+    if nyMod >= 955
+        exitNow := true
+        exitPx := close
+        why := "END OF DAY"
+    else if (pos == 1 ? low <= stopPx : high >= stopPx)
+        exitNow := true
+        exitPx := pos == 1 ? math.min(open, stopPx) : math.max(open, stopPx)
+        why := "STOP"
+    else
+        int added = 0
+        while nFills < maxUnits and (pos == 1 ? high >= nxtAdd : low <= nxtAdd)
+            nFills += 1
+            sumFills += nxtAdd
+            stopPx := nxtAdd - pos * stepPx
+            nxtAdd += pos * stepPx
+            added += 1
+            if (pos == 1 ? close <= stopPx : close >= stopPx)
+                break
+        if added > 0
+            label.new(bar_index, pos == 1 ? low : high, "ADD +" + str.tostring(added * unitQty) + "\n(" + str.tostring(nFills * unitQty) + " total)", style = pos == 1 ? label.style_label_up : label.style_label_down,
+                      color = addCol, textcolor = color.black, size = size.small)
+if exitNow
+    float pts = pos * (exitPx * nFills - sumFills) - costPts * nFills      // points per unit, after costs
+    float usd = pts * PV * unitQty
+    dayPts += pts
+    chartUsd += usd
+    label.new(bar_index, pos == 1 ? high : low, "CLOSE (" + why + ")\n" + (usd >= 0 ? "+$" : "-$") + str.tostring(math.abs(usd), "#,###") + "\n" + str.tostring(nFills * unitQty) + " " + contract,
+              style = pos == 1 ? label.style_label_down : label.style_label_up, color = exitCol, textcolor = color.black, size = size.small)
+    pos := 0
+    nFills := 0
+    lastExitBar := bar_index
+
+bool halfBar = (nyMod + 1) % 30 == 0 and nyMod >= 599 and nyMod < 900
+int  brk = not na(ub) and not na(sigma) ? (close > ub ? 1 : close < lb ? -1 : 0) : 0
+bool trendOk = not useTrend or (not na(sessAvg) and brk * (close - sessAvg) > 0 and brk * (close - e200) > 0)
+bool dayOk = dayPts > -dayLimPt and attempts < maxTries
+if tfOk and barstate.isconfirmed and pos == 0 and pendDir == 0 and bar_index != lastExitBar and halfBar and brk != 0 and trendOk and dayOk
+    pendDir := brk
+    attempts += 1
+
+// ── VISUALS ──────────────────────────────────────────────────────────────────
+plot(showBand and inRth ? ub : na, "Upper noise band", color.new(bullCol, 50), 1, plot.style_linebr)
+plot(showBand and inRth ? lb : na, "Lower noise band", color.new(bearCol, 50), 1, plot.style_linebr)
+plot(pos != 0 ? stopPx : na, "Trailing stop", exitCol, 2, plot.style_linebr)
+bgcolor(pos == 1 ? color.new(bullCol, 90) : pos == -1 ? color.new(bearCol, 90) : na)
+
+var table tfWarn = table.new(position.middle_center, 1, 1)
+if not tfOk and barstate.islast
+    table.cell(tfWarn, 0, 0, "NQ Trend-Day Pyramid works on the 1-minute chart only", text_color = color.black, bgcolor = exitCol, text_size = size.large)
+
+var table panel = table.new(position.top_right, 2, 8, bgcolor = color.new(#131722, 10), border_color = color.new(color.gray, 70), border_width = 1)
+if barstate.islast
+    float openPts = pos != 0 ? pos * (close * nFills - sumFills) : 0.0
+    float dayUsd = dayPts * PV * unitQty
+    bool  stopped = dayPts <= -dayLimPt or attempts >= maxTries
+    table.cell(panel, 0, 0, "NQ Trend-Day Pyramid", text_color = color.white, text_size = size.small)
+    table.cell(panel, 1, 0, na(sigma) ? "loading 14-day noise…" : "", text_color = exitCol, text_size = size.small)
+    table.cell(panel, 0, 1, "Position", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 1, pos == 0 ? "FLAT" : (pos == 1 ? "LONG " : "SHORT ") + str.tostring(nFills * unitQty) + " " + contract + " · open " + (openPts >= 0 ? "+$" : "-$") + str.tostring(math.abs(openPts * PV * unitQty), "#,###"),
+               text_color = pos == 1 ? bullCol : pos == -1 ? bearCol : color.gray, text_size = size.small)
+    table.cell(panel, 0, 2, "Today", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 2, (dayUsd >= 0 ? "+$" : "-$") + str.tostring(math.abs(dayUsd), "#,###") + " · attempts " + str.tostring(attempts) + "/" + str.tostring(maxTries) + (stopped ? " · STOP FOR TODAY" : ""),
+               text_color = stopped ? exitCol : color.white, text_size = size.small)
+    table.cell(panel, 0, 3, "Trade window", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 3, nyMod >= 599 and nyMod < 900 ? "OPEN (10:00–15:00 NY, checks every half hour)" : "closed (10:00–15:00 NY)", text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 4, "On this chart", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 4, str.tostring(daysTraded) + " days traded · " + str.tostring(winDays) + " winning · total " + (chartUsd >= 0 ? "+$" : "-$") + str.tostring(math.abs(chartUsd), "#,###"), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 5, "Tested 2017–Mar 2026 (1 NQ)", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 5, "+$18,090/yr · 24% winning days · best +$25,202 · worst −$679", text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 6, "Locked exam Apr–Sep 2026", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 6, "74 days · +$75/day avg · best day +$15,043", text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 7, "Expect", text_color = color.gray, text_size = size.small)
+    table.cell(panel, 1, 7, "most days a small loss; profit comes from a few big trend days", text_color = color.gray, text_size = size.small)
